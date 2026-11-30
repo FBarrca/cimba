@@ -132,6 +132,44 @@ void cmi_dataset_expand(struct cmb_dataset *dsp)
     }
 }
 
+void cmb_dataset_reserve(struct cmb_dataset *dsp, uint64_t capacity)
+{
+    cmb_assert_release(dsp != NULL);
+    cmb_assert_release(dsp->cookie == CMI_INITIALIZED);
+    cmb_assert_release(capacity <= SIZE_MAX / sizeof(double));
+    if (capacity <= dsp->cursize) return;
+    uint64_t size = dsp->cursize ? dsp->cursize : CMI_DATASET_INIT_SZ;
+    while (size < capacity) {
+        if (size > SIZE_MAX / sizeof(double) / 2) {
+            size = capacity;
+            break;
+        }
+        size *= 2;
+    }
+    dsp->xa = dsp->xa ? cmi_realloc(dsp->xa, (size_t)size * sizeof(double))
+                       : cmi_malloc((size_t)size * sizeof(double));
+    dsp->cursize = size;
+}
+
+uint64_t cmb_dataset_add_many(struct cmb_dataset *dsp, const double *values,
+                              uint64_t count)
+{
+    cmb_assert_release(dsp != NULL);
+    cmb_assert_release(dsp->cookie == CMI_INITIALIZED);
+    cmb_assert_release(count <= SIZE_MAX / sizeof(double) - dsp->count);
+    if (count == 0) return dsp->count;
+    cmb_assert_release(values != NULL);
+    cmb_dataset_reserve(dsp, dsp->count + count);
+    for (uint64_t i = 0; i < count; ++i) {
+        double x = values[i];
+        dsp->xa[dsp->count + i] = x;
+        dsp->max = x > dsp->max ? x : dsp->max;
+        dsp->min = x < dsp->min ? x : dsp->min;
+    }
+    dsp->count += count;
+    return dsp->count;
+}
+
 uint64_t cmb_dataset_add(struct cmb_dataset *dsp, const double x)
 {
     cmb_assert_release(dsp != NULL);

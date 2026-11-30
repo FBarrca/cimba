@@ -145,6 +145,14 @@ extern void cmb_dataset_sort(const struct cmb_dataset *dsp);
  * @param x The new sample value to add.
  * @return The new number of data values in the array.
  */
+/** Reserve at least capacity samples without changing count or statistics. */
+extern void cmb_dataset_reserve(struct cmb_dataset *dsp, uint64_t capacity);
+
+/** Append count samples with one capacity check. values must not alias dsp->xa.
+ * A zero count accepts NULL. NaNs follow cmb_dataset_add's min/max semantics. */
+extern uint64_t cmb_dataset_add_many(struct cmb_dataset *dsp,
+                                     const double *values, uint64_t count);
+
 extern uint64_t cmb_dataset_add(struct cmb_dataset *dsp, double x);
 
 /**

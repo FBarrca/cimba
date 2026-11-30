@@ -905,8 +905,31 @@ void test_empties(void)
     cmi_test_print_line("-");
 }
 
+static void test_bulk_dataset(void)
+{
+    struct cmb_dataset scalar, bulk;
+    cmb_dataset_initialize(&scalar);
+    cmb_dataset_initialize(&bulk);
+    cmb_dataset_reserve(&bulk, 2);
+    cmb_assert_release(bulk.count == 0);
+    cmb_assert_release(cmb_dataset_add_many(&bulk, NULL, 0) == 0);
+    const double values[] = {3.0, -2.0, NAN, 9.0, 0.0};
+    for (unsigned repeat = 0; repeat < 1000; ++repeat) {
+        cmb_dataset_add_many(&bulk, values, 5);
+        for (unsigned i = 0; i < 5; ++i) cmb_dataset_add(&scalar, values[i]);
+    }
+    cmb_assert_release(bulk.count == scalar.count);
+    cmb_assert_release(bulk.min == scalar.min && bulk.max == scalar.max);
+    for (uint64_t i = 0; i < bulk.count; ++i)
+        cmb_assert_release(bulk.xa[i] == scalar.xa[i] ||
+                          (isnan(bulk.xa[i]) && isnan(scalar.xa[i])));
+    cmb_dataset_terminate(&scalar);
+    cmb_dataset_terminate(&bulk);
+}
+
 int main(const int argc, char *argv[])
 {
+    test_bulk_dataset();
     uint64_t nsamples = MAX_SAMPLES;
     uint64_t seed = cmb_random_hwseed();
     bool timing_enabled = false;
