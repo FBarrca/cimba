@@ -2,7 +2,7 @@
 * cmb_datasummary - a running tally of basic statistics, not keeping
  *                    individual sample values.
  *
- * Copyright (c) Asbjørn M. Bonvik 1994, 1995, 2025.
+ * Copyright (c) Asbjørn M. Bonvik 2025-26
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -80,14 +80,14 @@ void cmb_datasummary_terminate(struct cmb_datasummary *dsp)
 {
     cmb_assert_release(dsp != NULL);
     cmb_assert_release((dsp->cookie == CMI_INITIALIZED)
-                    || cmi_memregistry_is_demolishing);
+                    || cmi_memregistry_is_abandoning);
 
     if (dsp->cookie == CMI_INITIALIZED) {
         dsp->cookie = CMI_UNINITIALIZED;
         dsp->count = 0u;
     }
 
-    if (!cmi_memregistry_is_demolishing) {
+    if (!cmi_memregistry_is_abandoning) {
         cmi_memregistry_remove(&(dsp->terminate));
     }
 
@@ -100,7 +100,7 @@ void cmb_datasummary_destroy(struct cmb_datasummary *dsp)
     /* Call cmb_datasummary_terminate first, please */
     cmb_assert_debug(dsp->cookie == CMI_UNINITIALIZED);
 
-    if (!cmi_memregistry_is_demolishing) {
+    if (!cmi_memregistry_is_abandoning) {
         /* Destroying normally, remove from register */
         cmi_memregistry_remove(&(dsp->destroy));
     }

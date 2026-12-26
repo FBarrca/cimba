@@ -37,23 +37,27 @@ enum cmi_process_awaitable_type {
 /*
  * cmi_process_awaitable - Things a process can be waiting for. The union of
  * pointer and handle are used for mutually exclusive cases (object in a queue
- * vs in a hashheap), while the guard_key is used to identify the unique
- * combination of a waiting process and a resource guard it is waiting at.
+ * vs in a hashheap), while the await_key is used to identify the unique waiting
+ * instance (for correct cancellation and detection of stale wakeup events). The
+ * granted flag signals that the request is granted by the resource guard and
+ * the corresponding wakeup event is scheduled for the current time, preventing
+ * any other request also arriving at the current time from grabbing the
+ * awaitable thing in the meantime.
  */
 struct cmi_process_awaitable {
     enum cmi_process_awaitable_type type;
+    bool granted;
     union { void *ptr; uint64_t handle; };
-    uint64_t guard_key;
+    uint64_t await_key;
     struct cmi_slist_node listhead;
 };
 
 extern CMB_THREAD_LOCAL struct cmi_mempool cmi_process_awaitabletags;
 
-/* Returns the newly created awaitable so the caller can record extra
- * per-wait state on it (e.g., a RESOURCE awaitable's guard_key). */
-extern struct cmi_process_awaitable *cmi_process_add_awaitable(struct cmb_process *pp,
-                                                enum cmi_process_awaitable_type type,
-                                                void *awaitable);
+extern struct cmi_process_awaitable *cmi_process_add_awaitable(
+                                            struct cmb_process *pp,
+                                            enum cmi_process_awaitable_type type,
+                                            void *awaitable);
 
 extern bool cmi_process_has_awaitable(const struct cmb_process *pp,
                                       enum cmi_process_awaitable_type type,
@@ -73,6 +77,15 @@ extern bool cmi_process_awaiting_key(const struct cmb_process *pp, uint64_t key)
  * pointed to by `guard`, or 0 if `pp` is not waiting in that guard. */
 extern uint64_t cmi_process_guard_key(const struct cmb_process *pp,
                                       const void *guard);
+
+/* Return a pointer to the awaitable without removing it, NULL if `pp` is not
+ * waiting in that guard. */
+extern struct cmi_process_awaitable *cmi_process_guard_awaitable(
+                                                const struct cmb_process *pp,
+                                                const void *guard);
+
+/* An internal variant of _hold with non-standard priority. */
+int64_t cmi_process_hold_prio(struct cmb_process *pp, double dur, int64_t pri);
 
 /*
  * cmi_process_holdable - Things that can be held by a process.
@@ -99,5 +112,12 @@ extern CMB_THREAD_LOCAL struct cmi_mempool cmi_process_waitertags;
 
 extern bool cmi_process_remove_waiter(struct cmb_process *pp,
                                       const struct cmb_process *waiter);
+
+/* Special values for the waitlist tiebreaker */
+#define CMI_PROCESS_TB_CLEARED  0u
+#define CMI_PROCESS_TB_ARMED    UINT64_MAX
+
+/* Test support: high-water marks of this thread's process tag pools */
+extern void cmi_process_tagpool_marks(uint64_t chunks[3], uint32_t rem[3]);
 
 #endif /* CIMBA_CMI_PROCESS_H */

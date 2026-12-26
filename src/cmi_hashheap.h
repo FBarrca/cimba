@@ -20,7 +20,7 @@
  * to the appropriate compare function is stored in the hashheap control
  * structure.
  *
- * Copyright (c) Asbjørn M. Bonvik 1993-1995, 2025-26.
+ * Copyright (c) Asbjørn M. Bonvik 2025-26.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -51,11 +51,14 @@
  * in the hash map it is located. The heap tag is 8 * 8 = 64 bytes large.
  */
 struct cmi_heap_tag {
-    uint64_t hash_key;    /* The unique handle/ID, sorting tiebreaker */
-    uint64_t hash_index;  /* Position in the hash map */
-    double   rank_d64;    /* Primary sort (e.g., time) */
-    int64_t  rank_i64;    /* Secondary sort (e.g., priority) */
-    void    *item[4];     /* The actual payload items */
+    uint64_t hash_key;      /* The unique handle/ID */
+    uint64_t hash_index;    /* Position in the hash map */
+    union {
+        double   rank_d64;  /* Primary sort (e.g., time) */
+        uint64_t rank_u64;  /* Alternative primary sort */
+    };
+    int64_t  rank_i64;      /* Secondary sort (e.g., priority) */
+    void    *item[4];       /* The actual payload items */
 };
 
 /*

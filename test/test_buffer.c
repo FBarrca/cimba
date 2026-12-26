@@ -78,7 +78,7 @@ static void end_sim_evt(void *subject, void *object)
     cmb_assert_always(cmb_process_status(thesim->nuisance) == CMB_PROCESS_FINISHED);
 }
 
-void *putterfunc(struct cmb_process *me, void *vctx)
+static void *putterfunc(struct cmb_process *me, void *vctx)
 {
     cmb_unused(me);
     cmb_assert_always(cmb_process_status(me) == CMB_PROCESS_RUNNING);
@@ -116,7 +116,7 @@ void *putterfunc(struct cmb_process *me, void *vctx)
     }
 }
 
-void *getterfunc(struct cmb_process *me, void *ctx)
+static void *getterfunc(struct cmb_process *me, void *ctx)
 {
     cmb_unused(me);
     cmb_assert_always(cmb_process_status(me) == CMB_PROCESS_RUNNING);
@@ -154,7 +154,7 @@ void *getterfunc(struct cmb_process *me, void *ctx)
     }
 }
 
-void *nuisancefunc(struct cmb_process *me, void *ctx)
+static void *nuisancefunc(struct cmb_process *me, void *ctx)
 {
     cmb_unused(me);
     cmb_assert_always(cmb_process_status(me) == CMB_PROCESS_RUNNING);
@@ -180,7 +180,7 @@ void *nuisancefunc(struct cmb_process *me, void *ctx)
     }
 }
 
-void test_buffer(const double duration, const uint64_t seed)
+static void test_buffer(const double duration, const uint64_t seed)
 {
     cmi_test_print_line("*");
     printf("*****************************   Testing buffers   ******************************\n");
@@ -284,6 +284,246 @@ void test_buffer(const double duration, const uint64_t seed)
     cmi_test_print_line("*");
 }
 
+/*
+ * Reproduction and regression test for reported issue #5
+ * A process with a partially fulfilled put or get request should keep its
+ * position in the waiting list for proper FIFO ordering among equal priority
+ * processes, not fall back to the back of the list.
+ */
+
+struct context {
+    struct cmb_buffer *buf;
+    double finish_time;
+};
+
+static void *partial_putterfunc(struct cmb_process *me, void *vctx)
+{
+    cmb_unused(me);
+    struct context *ctx = vctx;
+
+    uint64_t amount = 2u;
+    const int64_t sig = cmb_buffer_put(ctx->buf, &amount);
+    cmb_assert_always(sig == CMB_PROCESS_SUCCESS);
+
+    cmb_logger_user(stdout, USERFLAG1, "Success");
+    ctx->finish_time = cmb_time();
+
+    return NULL;
+}
+
+static void *partial_drainfunc(struct cmb_process *me, void *vctx)
+{
+    cmb_unused(me);
+    struct cmb_buffer *buf = vctx;
+
+    for (int i = 0; i < 4; i++) {
+        const double interval = 10.0;
+        cmb_process_hold(interval);
+        uint64_t amount = 1u;
+        const int64_t sig = cmb_buffer_get(buf, &amount);
+        cmb_assert_always(sig == CMB_PROCESS_SUCCESS);
+    }
+
+    return NULL;
+}
+
+static void *partial_getterfunc(struct cmb_process *me, void *vctx)
+{
+    cmb_unused(me);
+    struct context *ctx = vctx;
+
+    uint64_t amount = 2u;
+    const int64_t sig = cmb_buffer_get(ctx->buf, &amount);
+    cmb_assert_always(sig == CMB_PROCESS_SUCCESS);
+
+    cmb_logger_user(stdout, USERFLAG1, "Success");
+    ctx->finish_time = cmb_time();
+
+    return NULL;
+}
+
+static void *partial_feedfunc(struct cmb_process *me, void *vctx)
+{
+    cmb_unused(me);
+    struct cmb_buffer *buf = vctx;
+
+    for (int i = 0; i < 4; i++) {
+        const double interval = 10.0;
+        cmb_process_hold(interval);
+        uint64_t amount = 1u;
+        const int64_t sig = cmb_buffer_put(buf, &amount);
+        cmb_assert_always(sig == CMB_PROCESS_SUCCESS);
+    }
+
+    return NULL;
+}
+
+static void test_partials(void)
+{
+    struct context ctx[2];
+
+    cmb_event_queue_initialize(0.0);
+
+    cmb_logger_flags_off(CMB_LOGGER_INFO);
+    cmb_logger_flags_off(USERFLAG1);
+
+    /* Create a small buffer */
+    struct cmb_buffer *buf = cmb_buffer_create();
+    uint64_t cap = 2u;
+    cmb_buffer_initialize(buf, "Buf", cap);
+    ctx[0].buf = buf;
+    ctx[1].buf = buf;
+
+    /* Get version of issue #5 */
+    struct cmb_process *g1 = cmb_process_create();
+    cmb_process_initialize(g1, "G1", partial_getterfunc, &(ctx[0]), 0);
+    cmb_process_start(g1);
+
+    struct cmb_process *g2 = cmb_process_create();
+    cmb_process_initialize(g2, "G2", partial_getterfunc, &(ctx[1]), 0);
+    cmb_process_start(g2);
+
+    struct cmb_process *fp = cmb_process_create();
+    cmb_process_initialize(fp, "Feed", partial_feedfunc, buf, 0);
+    cmb_process_start(fp);
+
+    cmb_event_queue_execute();
+
+    cmb_process_terminate(fp);
+    cmb_process_destroy(fp);
+
+    cmb_process_terminate(g2);
+    cmb_process_destroy(g2);
+
+    cmb_process_terminate(g1);
+    cmb_process_destroy(g1);
+
+    cmb_event_queue_terminate();
+
+    cmb_assert_always((ctx[0].finish_time == 20.0) && (ctx[1].finish_time == 40.0));
+
+    /* Put version of issue #5 */
+    cmb_event_queue_initialize(0.0);
+    cmb_buffer_put(buf, &cap);
+
+    struct cmb_process *p1 = cmb_process_create();
+    cmb_process_initialize(p1, "P1", partial_putterfunc, &(ctx[0]), 0);
+    cmb_process_start(p1);
+
+    struct cmb_process *p2 = cmb_process_create();
+    cmb_process_initialize(p2, "P2", partial_putterfunc, &(ctx[1]), 0);
+    cmb_process_start(p2);
+
+    struct cmb_process *dp = cmb_process_create();
+    cmb_process_initialize(dp, "Drain", partial_drainfunc, buf, 0);
+    cmb_process_start(dp);
+
+    cmb_event_queue_execute();
+
+    cmb_process_terminate(dp);
+    cmb_process_destroy(dp);
+
+    cmb_process_terminate(p2);
+    cmb_process_destroy(p2);
+
+    cmb_process_terminate(p1);
+    cmb_process_destroy(p1);
+
+    cmb_buffer_terminate(buf);
+    cmb_buffer_destroy(buf);
+
+    cmb_event_queue_terminate();
+
+    cmb_assert_always((ctx[0].finish_time == 20.0) && (ctx[1].finish_time == 40.0));
+}
+
+/* For the in-flight grant test */
+struct inflight_ctx {
+    struct cmb_buffer *buf;
+    double arrive;          /* delay before trying to get */
+    double got_time;        /* when the get returned, -1.0 if never */
+};
+
+static void *inflight_putter(struct cmb_process *me, void *vctx)
+{
+    cmb_unused(me);
+    cmb_assert_always(vctx != NULL);
+    struct cmb_buffer *bp = vctx;
+
+    cmb_assert_always(cmb_process_hold(10.0) == CMB_PROCESS_SUCCESS);
+    uint64_t n = 2u;
+    cmb_assert_always(cmb_buffer_put(bp, &n) == CMB_PROCESS_SUCCESS);
+    cmb_assert_always(n == 0u);
+
+    return NULL;
+}
+
+static void *inflight_getter(struct cmb_process *me, void *vctx)
+{
+    cmb_unused(me);
+    cmb_assert_always(vctx != NULL);
+    struct inflight_ctx *ctx = vctx;
+
+    cmb_assert_always(cmb_process_hold(ctx->arrive) == CMB_PROCESS_SUCCESS);
+    uint64_t n = 2u;
+    cmb_assert_always(cmb_buffer_get(ctx->buf, &n) == CMB_PROCESS_SUCCESS);
+    cmb_assert_always(n == 2u);
+    ctx->got_time = cmb_time();
+
+    return NULL;
+}
+
+static void test_inflight(void)
+{
+    cmb_event_queue_initialize(0.0);
+
+    struct cmb_buffer *buf = cmb_buffer_create();
+    cmb_buffer_initialize(buf, "Buf", 10u);
+
+    /* Getter G1 waits for 2 from t=1. The putter puts 2 at t=10, granting
+     * them to G1. Sniper X arrives at exactly t=10, asking for 2 as well,
+     * before G1 has resumed. G1 must get them, X must keep waiting. */
+    struct inflight_ctx g1_ctx = { .buf = buf, .arrive = 1.0, .got_time = -1.0 };
+    struct inflight_ctx x_ctx = { .buf = buf, .arrive = 10.0, .got_time = -1.0 };
+
+    struct cmb_process *pp = cmb_process_create();
+    cmb_process_initialize(pp, "Putter", inflight_putter, buf, 5);
+    cmb_process_start(pp);
+
+    struct cmb_process *g1 = cmb_process_create();
+    cmb_process_initialize(g1, "G1", inflight_getter, &g1_ctx, 0);
+    cmb_process_start(g1);
+
+    struct cmb_process *x = cmb_process_create();
+    cmb_process_initialize(x, "X", inflight_getter, &x_ctx, 0);
+    cmb_process_start(x);
+
+    cmb_event_queue_execute();
+
+    /* The queued getter must win the tied-timestamp race at t=10 */
+    cmb_assert_always(g1_ctx.got_time == 10.0);
+    cmb_assert_always(x_ctx.got_time < 0.0);
+    cmb_assert_always(cmb_process_status(x) == CMB_PROCESS_RUNNING);
+    cmb_assert_always(cmb_buffer_level(buf) == 0u);
+
+    /* X is still waiting for its items, stop it before cleaning up */
+    cmb_assert_always(cmb_process_stop(x, NULL) == CMB_PROCESS_SUCCESS);
+
+    cmb_process_terminate(x);
+    cmb_process_destroy(x);
+
+    cmb_process_terminate(g1);
+    cmb_process_destroy(g1);
+
+    cmb_process_terminate(pp);
+    cmb_process_destroy(pp);
+
+    cmb_buffer_terminate(buf);
+    cmb_buffer_destroy(buf);
+
+    cmb_event_queue_terminate();
+}
+
 int main(const int argc, char *argv[])
 {
     bool timing_enabled = false;
@@ -321,6 +561,8 @@ int main(const int argc, char *argv[])
     const clock_t start_time = clock();
 
     test_buffer(dur, seed);
+    test_partials();
+    test_inflight();
 
     if (timing_enabled) {
         const clock_t end_time = clock();

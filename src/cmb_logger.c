@@ -1,7 +1,7 @@
 /*
  * cmb_logger.c - centralized logging functions with simulation timestamps
  *
- * Copyright (c) Asbjørn M. Bonvik 1993-1995, 2025-26.
+ * Copyright (c) Asbjørn M. Bonvik 2025-26.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,7 +18,6 @@
 
 #include <inttypes.h>
 #include "cmi_thread.h"
-#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,7 +87,6 @@ CMB_THREAD_LOCAL uint64_t cmi_logger_trial_idx = CMI_NO_TRIAL_IDX;
  * For recovering from trial-ending cmb_logger_error calls,
  * defined in cimba.c. Effectively throwing an exception.
  */
-extern CMB_THREAD_LOCAL jmp_buf cmi_worker_recovery;
 extern CMB_THREAD_LOCAL bool cmi_recovery_armed;
 extern void cmi_event_queue_cleanup(void);
 
@@ -167,6 +165,21 @@ int cmb_logger_vfprintf(FILE *fp,
 {
     int ret = 0;
     if ((flags & logger_mask()) != 0) {
+        static CMB_THREAD_LOCAL bool in_formatter = false;
+        const char *tstr = NULL;
+        if (!in_formatter) {
+            const char *(*tff)(double) = __atomic_load_n(&timeformatter, __ATOMIC_RELAXED);
+            logger_assert_debug(tff != NULL);
+            in_formatter = true;
+            tstr = tff(cmb_time());
+            in_formatter = false;
+        }
+        else {
+            /* Reentered from somewhere inside the user-provided time formatter
+             * function. Use default to avoid a recursive mutex deadlock */
+            tstr = time_to_string(cmb_time());
+        }
+
         cmi_mutex_lock(&cmi_logger_mutex);
         int r = 0;
         if (cmi_logger_trial_idx != CMI_NO_TRIAL_IDX) {
@@ -178,7 +191,7 @@ int cmb_logger_vfprintf(FILE *fp,
         const char *(*tff)(double) = NULL;
         tff = __atomic_load_n(&timeformatter, __ATOMIC_RELAXED);
         logger_assert_debug(tff != NULL);
-        r = fprintf(fp, "%s\t", tff(cmb_time()));
+        r = fprintf(fp, "%s\t", tstr);
         logger_assert_debug(r > 0);
         ret += r;
 
@@ -259,7 +272,7 @@ void cmi_logger_error(FILE *fp,
                       ...)
 {
     /* We should never end back here during an ongoing teardown */
-    logger_assert_always(!cmi_memregistry_is_demolishing);
+    logger_assert_always(!cmi_memregistry_is_abandoning);
 
     if ((CMB_LOGGER_ERROR & logger_mask()) != 0) {
         fflush(NULL);

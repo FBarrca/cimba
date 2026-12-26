@@ -114,11 +114,14 @@ enum cmb_process_state {
  * @brief The process struct, inheriting all properties from `cmi_coroutine` by
  * composition, adding the name, priority, and lists of resources it may be
  * holding and things it may be waiting for.
+ *
+ * TODO: doubly linked list of waiters for uniqueness and efficiency.
 */
 struct cmb_process {
     struct cmi_coroutine core;              /**< The parent coroutine */
     uint64_t handle;                        /**< Unique identifier */
     int64_t priority;                       /**< The current process priority */
+    uint64_t tiebreaker;                    /**< Internal use, ensuring FIFO wait for various resource types  */
     struct cmi_slist_node awaits;           /**< What this process is waiting for, if anything */
     struct cmi_slist_node resources;        /**< Any resources held by this process */
     struct cmi_slist_node waiters;          /**< Any other processes waiting for this process to finish */
@@ -212,11 +215,14 @@ extern void cmb_process_initialize_wssz(struct cmb_process *pp,
  * @brief Deallocate memory for the underlying coroutine stack but not for the
  * process object itself. In particular, the process exit value is still there.
  *
+ * Any scheduled events with this process as subject will be canceled, including
+ * any user-defined events, since a terminated process cannot take any action.
+ *
  * The process must be finished (exited, stopped, or returned) before calling.
  * Do not confuse this object destructor function with `cmb_process_stop` (or
  * its alias `cmb_process_kill`) forcing a running process to exit non-
- * voluntarily. Call one of those first if nuking a running process from the
- * outside.
+ * voluntarily. Call one of those first if you are nuking a running process from
+ * the outside.
  *
  * @memberof cmb_process
  * @param pp Pointer to an already created process.

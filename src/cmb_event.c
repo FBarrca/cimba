@@ -2,7 +2,7 @@
  * cmb_event.c - event view of discrete event simulation.
  * Provides routines to handle clock sequencing and event scheduling.
  *
- * Copyright (c) Asbjørn M. Bonvik 1993-1995, 2025-26.
+ * Copyright (c) Asbjørn M. Bonvik 2025-26.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,8 +16,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
-#include <assert.h>
 
 #include "cmb_assert.h"
 #include "cmb_event.h"
@@ -47,7 +45,10 @@ static CMB_THREAD_LOCAL struct cmi_hashheap *event_queue = NULL;
 
 /* Temporary index buffer for pattern matches, static thread local for efficiency */
 static CMB_THREAD_LOCAL uint64_t *match_buf = NULL;
-static CMB_THREAD_LOCAL uint64_t match_buf_size = UINT64_C(0);
+static CMB_THREAD_LOCAL uint64_t match_buf_size = 0u;
+
+/* Forward declaration of helper function */
+static void recycle_waiters(void);
 
 /* The memory layout of an event */
 struct event_peek {
@@ -125,6 +126,7 @@ void cmb_event_queue_terminate(void)
 {
     cmb_assert_release(event_queue != NULL);
 
+    recycle_waiters();
     cmi_hashheap_terminate(event_queue);
     cmi_hashheap_destroy(event_queue);
     event_queue = NULL;
@@ -133,7 +135,7 @@ void cmb_event_queue_terminate(void)
     if (match_buf != NULL) {
         cmi_free(match_buf);
         match_buf = NULL;
-        match_buf_size = UINT64_C(0);
+        match_buf_size = 0u;
     }
 }
 
@@ -142,6 +144,7 @@ void cmb_event_queue_terminate(void)
  */
 void cmb_event_queue_clear(void)
 {
+    recycle_waiters();
     cmi_hashheap_clear(event_queue);
 }
 
@@ -168,6 +171,7 @@ void cmi_event_queue_cleanup(void)
 void cmi_event_queue_reset(void)
 {
     if (event_queue != NULL) {
+        recycle_waiters();
         cmi_hashheap_terminate(event_queue);
         cmi_hashheap_destroy(event_queue);
         event_queue = NULL;
@@ -254,7 +258,7 @@ static void wakeup_event_occurred(void *vp, void *arg)
     cmb_assert_debug(vp != NULL);
     struct cmb_process *pp = (struct cmb_process *)vp;
     const uint64_t handle = (uint64_t)arg;
-    cmb_assert_debug(handle != UINT64_C(0));
+    cmb_assert_debug(handle != 0u);
 
     /* Stale unless pp is still parked in the wait this wakeup was issued for. */
     if (!cmi_process_has_awaitable(pp,
@@ -286,7 +290,7 @@ static void wakeup_event_cancelled(void *vp, void *arg)
     cmb_assert_debug(vp != NULL);
     struct cmb_process *pp = (struct cmb_process *)vp;
     const uint64_t handle = (uint64_t)arg;
-    cmb_assert_debug(handle != UINT64_C(0));
+    cmb_assert_debug(handle != 0u);
 
     /* Stale unless pp is still parked in the wait this wakeup was issued for. */
     if (!cmi_process_has_awaitable(pp,
@@ -311,6 +315,8 @@ static void wake_event_waiters_occurred(struct cmi_slist_node *waiters, const ui
 {
     cmb_assert_debug(waiters != NULL);
 
+    /* Wake in FIFO order, so reverse LIFO list */
+    cmi_slist_reverse(waiters);
     while (!cmi_slist_is_empty(waiters)) {
         struct cmi_slist_node *head = cmi_slist_pop(waiters);
         struct cmi_process_waiter *pw = cmi_container_of(head,
@@ -334,6 +340,8 @@ static void wake_event_waiters_cancelled(struct cmi_slist_node *waiters, const u
 {
     cmb_assert_debug(waiters != NULL);
 
+    /* Wake in FIFO order, so reverse LIFO list */
+    cmi_slist_reverse(waiters);
     while (!cmi_slist_is_empty(waiters)) {
         struct cmi_slist_node *head = cmi_slist_pop(waiters);
         struct cmi_process_waiter *pw = cmi_container_of(head,
@@ -668,5 +676,25 @@ void cmi_event_thread_cleanup(void)
 {
     if (match_buf != NULL) {
         cmi_free(match_buf);
+    }
+}
+
+/*
+ * recycle_waiters - Return the waiter tags of all events still in the queue
+ * to their pool. Only touches the tags, not the processes they point to.
+ */
+static void recycle_waiters(void)
+{
+    if ((event_queue == NULL) || (event_queue->heap == NULL)) {
+        return;
+    }
+
+    for (uint64_t ui = 1u; ui <= event_queue->heap_count; ui++) {
+        struct event_peek *ep = (struct event_peek *)(event_queue->heap[ui].item);
+        while (!cmi_slist_is_empty(&(ep->waiters))) {
+            struct cmi_slist_node *head = cmi_slist_pop(&(ep->waiters));
+            cmi_mempool_free(&cmi_process_waitertags,
+                             cmi_container_of(head, struct cmi_process_waiter, listhead));
+        }
     }
 }

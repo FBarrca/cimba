@@ -8,7 +8,7 @@
  */
 
 /*
- * Copyright (c) Asbjørn M. Bonvik 1994, 1995, 2025-26.
+ * Copyright (c) Asbjørn M. Bonvik 2025-26.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -26,20 +26,7 @@
 #ifndef CIMBA_CIMBA_H
 #define CIMBA_CIMBA_H
 
-/** \cond */
-#define CIMBA_VERSION_MAJOR 3
-#define CIMBA_VERSION_MINOR 0
-#define CIMBA_VERSION_PATCH 0
-
-#define CMI_STRINGIFY(x) #x
-
-#define CMI_TOSTRING(A, B, C) \
-                CMI_STRINGIFY(A) "." CMI_STRINGIFY(B) "." CMI_STRINGIFY(C)
-
-#define CIMBA_VERSION CMI_TOSTRING(CIMBA_VERSION_MAJOR, \
-                                   CIMBA_VERSION_MINOR, \
-                                   CIMBA_VERSION_PATCH)
-/** \endcond */
+#include "cimba_version.h"
 
 /**
  * @brief Returns a version string in printable format.
@@ -242,16 +229,23 @@ extern void *cimba_thread_context(void);
 extern uint64_t cimba_thread_id(void);
 
 /**
-* @brief Get the number of worker threads
+* @brief Get the total number of worker threads to be used by cimba_run().
 *
 * @return Number of worker threads (running or otherwise), >= 1.
 */
 extern uint32_t cimba_threads_num(void);
 
 /**
+* @brief Get the number of worker threads running right now.
+*
+* @return Number of running worker threads, >= 0.
+*/
+extern uint32_t cimba_threads_inuse(void);
+
+/**
 * @brief Set the maximal number of worker threads to be used by Cimba. Can only
 *        be set before or between Cimba runs.
-
+*
 * @param n_threads The number of threads to use. Zero means default number,
 *                  i.e., equal to the number of CPU cores reported by the
 *                  operating system. Returns the actual number used, same value
@@ -259,7 +253,20 @@ extern uint32_t cimba_threads_num(void);
 *
 * @return Number of worker threads to be used on the next run, >= 1
 */
-extern uint32_t cimba_threads_use(uint32_t n_threads);
+extern uint32_t cimba_threads_set(uint32_t n_threads);
+
+/**
+* @brief Alias for cimba_threads_set(threads).
+*
+* @param n_threads The number of threads to use.
+*
+* @return Number of worker threads to be used on the next run, >= 1
+*/
+CMB_MAYBE_UNUSED
+static inline uint32_t cimba_threads_use(uint32_t n_threads)
+{
+    return cimba_threads_set(n_threads);
+}
 
 /**
 * @brief Get the total number of trials in this experiment

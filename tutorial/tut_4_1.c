@@ -422,7 +422,7 @@ void end_sim_evnt(void *subject, void *object)
     cmb_event_queue_clear();
 }
 
-static void start_rec(void *subject, void *object)
+static void start_rec_evnt(void *subject, void *object)
 {
     cmb_unused(subject);
 
@@ -435,14 +435,14 @@ static void start_rec(void *subject, void *object)
     }
 }
 
-static void stop_rec(void *subject, void *object)
+static void stop_rec_evnt(void *subject, void *object)
 {
     cmb_unused(subject);
 
     const struct context *ctxp = object;
     const struct simulation *simp = ctxp->sim;
 
-    cmb_resourcepool_start_recording(simp->tugs);
+    cmb_resourcepool_stop_recording(simp->tugs);
     for (int i = 0; i < 2; i++) {
         cmb_resourcepool_stop_recording(simp->berths[i]);
     }
@@ -510,9 +510,9 @@ void run_trial(void *vtrl)
 
     /* Schedule the simulation control events */
     double t = trlp->warmup_h;
-    cmb_event_schedule(start_rec, NULL, &ctx, t, 0);
+    cmb_event_schedule(start_rec_evnt, NULL, &ctx, t, 0);
     t += trlp->duration_h;
-    cmb_event_schedule(stop_rec, NULL, &ctx, t, 0);
+    cmb_event_schedule(stop_rec_evnt, NULL, &ctx, t, 0);
     /* Set a large negative priority for the stop event to ensure normal events go first */
     cmb_event_schedule(end_sim_evnt, NULL, &ctx, t, -100);
 

@@ -2,7 +2,7 @@
  * cmb_dataset.c - an automatically resizing array of possibly unordered
  * sample values, each sample a double.
  *
- * Copyright (c) Asbjørn M. Bonvik 1994, 1995, 2025.
+ * Copyright (c) Asbjørn M. Bonvik 2025-26.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -80,7 +80,7 @@ void cmb_dataset_terminate(struct cmb_dataset *dsp)
 {
     cmb_assert_release(dsp != NULL);
     cmb_assert_release((dsp->cookie == CMI_INITIALIZED)
-                    || cmi_memregistry_is_demolishing);
+                    || cmi_memregistry_is_abandoning);
 
     if (dsp->cookie == CMI_INITIALIZED) {
         dsp->cookie = CMI_UNINITIALIZED;
@@ -93,7 +93,7 @@ void cmb_dataset_terminate(struct cmb_dataset *dsp)
         }
     }
 
-    if (!cmi_memregistry_is_demolishing) {
+    if (!cmi_memregistry_is_abandoning) {
        cmi_memregistry_remove(&(dsp->terminate));
     }
 
@@ -106,7 +106,7 @@ void cmb_dataset_destroy(struct cmb_dataset *dsp)
     /* Call cmb_dataset_terminate first, please */
     cmb_assert_debug(dsp->cookie == CMI_UNINITIALIZED);
 
-    if (!cmi_memregistry_is_demolishing) {
+    if (!cmi_memregistry_is_abandoning) {
         cmi_memregistry_remove(&(dsp->destroy));
     }
 
@@ -250,7 +250,7 @@ static void dataset_heapify(const uint64_t un,
 }
 
 /* Heapsort from smallest to largest value */
-void cmb_dataset_sort(const struct cmb_dataset *dsp)
+void cmb_dataset_sort(struct cmb_dataset *dsp)
 {
     cmb_assert_release(dsp != NULL);
     cmb_assert_release(dsp->cookie == CMI_INITIALIZED);
@@ -866,7 +866,7 @@ void cmb_dataset_ACF(const struct cmb_dataset *dsp,
  * to avoid repeating a computationally expensive step if already done once.
  */
 static const double pacf_min_variance = 1.0e-12;
-static const double pacf_tolerance = 1.0e-9;
+CMB_MAYBE_UNUSED static const double pacf_tolerance = 1.0e-9;
 
 void cmb_dataset_PACF(const struct cmb_dataset *dsp,
                       const unsigned int n,

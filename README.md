@@ -12,6 +12,8 @@ a similar combination of powerful features and performance.
 It is currently implemented for both Linux and Windows on the x86-64 architecture, 
 with other platforms planned.
 
+[![DOI](https://zenodo.org/badge/1044537259.svg)](https://doi.org/10.5281/zenodo.24199885)
+
 ### Why should I use it?
 It is powerful, fast, reliable, and free.
 
@@ -75,20 +77,10 @@ It is powerful, fast, reliable, and free.
     runtime. See [the documentation](https://cimba.readthedocs.io/en/latest/background.html#benchmarking-cimba-performance) 
     for technical details on this benchmark. 
 
-  * Another performance reference point is found in the literature on large-scale
-    parallel discrete event simulation (PDES). In these models, each simulation run is
-    distributed across many physical cores.
-    [Fujimoto (2015)](https://informs-sim.org/wsc15papers/004.pdf) states that performance
-    for the PDES algorithms has leveled out at around 250 k events/second/core
-    on massively parallel supercomputers due to the inherent clock speed limitations on 
-    each core, and that further performance improvement in recent years comes from 
-    increasing the number of cores. 
-  
-    *Cimba runs two orders of magnitude faster than this on a per-core basis.* The CPU used 
-    in the benchmark above has 32 _physical_ cores, running two threads per physical core.
-    Cimba executed 42 M events/sec on a single core and 34 M events/second/core on 32
-    physical cores. The reason is that keeping our entire event queue in "hot" CPU cache memory
-    is orders of magnitude faster than communicating the events across a link between separate devices.
+  * Another set of performance benchmarks are the space-parallel discrete event 
+    simulation frameworks, such as [ROSS](https://ross-org.github.io). We have started 
+    to get some quite interesting benchmark results also in this area, but we will save 
+    those for an upcoming paper. Once published, it will also be quoted here.
 
   * If you need even higher speed, CUDA kernels can be used for massively parallel 
     computation inside each simulated process, e.g., for AI-enabled agents or for 
@@ -112,12 +104,12 @@ It is powerful, fast, reliable, and free.
   
   * Cimba is compatible with sanitizers for undefined behavior (UBSan), memory 
     address safety (ASan), thread safety (TSan), and memory leaks (LeakSan). These 
-    sanitizers are executed  utomatically as GitHub runners on every push to the 
+    sanitizers are executed automatically as GitHub runners on every push to the 
     repository as public verification of our reliability claim, right 
     here: https://github.com/ambonvik/cimba/actions
 
   * The code is routinely reviewed adversially by the latest and greatest AI tools as 
-    they become available, most recently Anthropic Claude Fable 5 (August 2026) and 
+    they become available, most recently Anthropic Claude Fable 5.2 (November 2026) and 
     OpenAI GPT 5.6 Sol (September 2026). Any bugs identified by these reviews are 
     fixed, and a follow-up verification review is done. The reviews can be found here:
     https://github.com/ambonvik/cimba/tree/main/code_reviews
@@ -370,11 +362,11 @@ delay breaking your line of thought.
 
 If you can run, say, 10 replications with SimPy within a certain budget for time and 
 computing resources, you can run 700 with Cimba. That will tighten the confidence 
-intervals in your results by a factor of about 8. The details are in our 
+intervals in your results by a factor of nearly 10. The details are in our 
 blog post on the topic, 
 [Speed is (statistical) power](https://ambonvik.github.io/speed-is-power/).
 
-For another illustration of how to benefit from the sheer speed, the experiment in 
+Or you can do many more parameter variations. The experiment in 
 [test_cimba.c](test/test_cimba.c)
 simulates an M/G/1 queue at four different levels of 
 service process variability. For each variability level, it tries 
@@ -382,16 +374,16 @@ five system utilization levels. There are ten replications for each parameter
 combination, in total 4 * 5 * 10 = 200 trials. Each trial lasts for one million 
 time units, where the average service time always is 1.0 time units. 
 
-This entire simulation runs in *about 1.5 seconds* on an AMD Threadripper 3970X with 
+This entire simulation runs in *about one second* on an AMD Threadripper 3970X with 
 Arch Linux and produces the chart below.
 
 ![M/G/1 queue](images/MG1%20example.png)
 
 Or, for a more "real" example, see 
 [our tutorial 5](https://cimba.readthedocs.io/en/latest/tutorial.html#adding-cuda-gpu-power-for-simulation-physics).
-Using the same 64-core Threadripper and dual RTX 3090 GPUs, it runs 300 trials of an AWACS
+Using the same 64-core Threadripper and dual RTX 3090 GPUs, it runs 320 trials of an AWACS
 scenario with detailed three-dimensional
-physics in 73 seconds. Each trial is a six-hour simulation of a thousand target
+physics in 78 seconds. Each trial is a six-hour simulation of a thousand target
 processes (coroutines) and one sensor process (coroutine) on a 1000 x 1000 nautical mile
 synthetic terrain with one arcsecond resolution (approximately 30 meters). The sensor 
 process models a scanning S-band surveillance radar including 
@@ -400,12 +392,12 @@ and specular multipath. The model uses radar dwell intervals (time steps) of 0.0
 
 The screenshot below shows one frame from this simulation. The size of
 each target is its current radar cross-section, the color is the current detection status.
-The vector on the sphere representing the AWACS indicates the current direction of 
+The vector on the red sphere representing the AWACS indicates the current direction of 
 the radar lobe. The visualization is done in [ParaView](https://www.paraview.org).
 
 ![AWACS racetrack](images/tut_5_1c.png)
 
-Cimba is able to harness *all* the computing power available in modern computer 
+Cimba is able to harness all the computing power available in modern computer 
 architectures for your simulation purposes, whatever they are.
 
 ### What do you mean by "well engineered"?
@@ -475,10 +467,12 @@ version 2.0 in ANSI C and Perl around 1995–96. The present version written in
 C23 with POSIX pthreads is the third major rebuild, and the first public version.
 
 ### You had me at "free." How do I get my hands on Cimba?
-It is right here. You clone the repository, build, and install it. You
-will need a C compiler and the Meson build manager. On Linux, you can use GCC 
-or Clang, while the recommended approach on Windows is MinGW with its GCC 
-compiler. For convenience, we recommend the CLion integrated development environment 
-with GCC, Meson, and Ninja built-in support on both Linux and Windows.
+It is right here. You clone the repository (or download and extract the compressed 
+archive if you prefer not getting the entire history along with the latest version),
+build, and install it. You will need a C compiler, the NASM assembler, and the Meson
+build manager. On Linux, you can use GCC or Clang, while the recommended approach on 
+Windows is MinGW with its GCC compiler. For convenience, we recommend the CLion 
+integrated development environment with GCC, Meson, and Ninja built-in support on 
+both Linux and Windows.
 
 You will find the installation guide here: https://cimba.readthedocs.io/en/latest/installation.html

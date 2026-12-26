@@ -1,7 +1,7 @@
 /*
  * cmb_random.c - pseudo-random number generators and distributions
  *
- * Copyright (c) Asbjørn M. Bonvik 1994, 1995, 2025-26.
+ * Copyright (c) Asbjørn M. Bonvik 2025-26.
  *
  * The normal and exponential distributions below are based on code at
  *      https://github.com/cd-mcfarland/fast_prng
@@ -77,12 +77,14 @@ uint64_t cmb_random_sfc64(void)
 /*
  * The MurmurHash3 finalizer function, used e.g. for bootstrapping thread seeds
  * from a common master seed, e.g. from command line input.
+ * Multiplies the nonce by floor(2^64 / phi), where phi is the golden ratio,
+ * to ensure non-overlapping results for different master seeds.
  *
  * See: https://github.com/aappleby/smhasher/wiki/MurmurHash3
  */
 uint64_t cmb_random_fmix64(const uint64_t seed, const uint64_t nonce)
 {
-    uint64_t h = seed + nonce;
+    uint64_t h = seed ^ (nonce * 0x9e3779b97f4a7c15ULL);
     h ^= h >> 33;
     h *= 0xff51afd7ed558ccd;
     h ^= h >> 33;
@@ -1135,7 +1137,7 @@ uint64_t cmb_random_poisson(double r)
         const double z = cmb_random_std_normal();
         const double d = floor(r + sqrt(r) * z + 0.5);
         if (d <= 0.0) {
-            x = UINT64_C(0);
+            x = 0u;
         }
         else if (d >= (double)UINT64_MAX) {
             x = UINT64_MAX;
@@ -1356,7 +1358,7 @@ void cmb_random_alias_destroy(struct cmb_random_alias *ap)
     cmb_assert_debug(ap->uprob != NULL);
     cmb_assert_debug(ap->alias != NULL);
 
-    if (!cmi_memregistry_is_demolishing) {
+    if (!cmi_memregistry_is_abandoning) {
         cmi_memregistry_remove(&(ap->destroy));
     }
 

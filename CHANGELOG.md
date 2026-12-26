@@ -1,8 +1,66 @@
 ## Cimba change log
 
 Note: Version numbers are MAJOR.MINOR.PATCH per [Semantic Versioning](https://semver.org).
+The semantic versioning applies to the code only, not necessarily already-compiled
+binaries. There is no promise of binary (linker) compatibility between releases.
 We will only summarize new features, changes, and bug fixes below. For complete details, 
 see the git commit history.
+
+### 2026-11-25: 3.1.2
+Bug fixes for issues surfaced by AI code review, details in
+  'code_reviews/20261114 Cimba code review by Claude Fable 5.2 high.md' with verification 
+  in 'code_reviews/20261124 Cimba verification review by Claude Opus 5.5 high.md'. In 
+  summary: 
+* Closed several loopholes / race conditions for resuming processes in wrong sequence, 
+  possibly changing the bitwise result from earlier runs.
+* Detect spurious CMB_PROCESS_SUCCESS signals that do not belong to current wait. 
+  The CMB_PROCESS_SUCCESS value is reserved for the ongoing wait, some other timer
+  returning it to a waiting process is a model error.
+* Several debug asserts promoted to release asserts, including one that forbids calling
+  cmb_process_interrupt() with CMB_PROCESS_SUCCESS signal value.
+* Processes waiting for events or other processes are now woken in FIFO order.
+* Stopping a cmb_process that has been started but not yet executed its start event 
+  will now prevent it from running and return CMB_PROCESS_SUCCESS.
+* Terminating or destroying a process now cancels every event with it as subject,
+  including any user-defined events.
+* cmb_dataset_sort() no longer declares its argument as const. Although legal C, it was
+  semantically confusing for a function that very much modifies its target dataset.
+* Hardened trial abandoning logic to avoid crashes, e.g., if abandoning a trial
+  with cmb_ objects declared as local variables on the stack.
+* Calling cimba_run() from inside a trial now trips an assert instead of deadlocking
+  silently on a mutex.
+* The default number of worker threads now follows the CPU affinity mask.
+* Linux binary soversion set to equal Cimba version, e.g., libcimba.so.3.1.2. The
+  Windows DLL name changes with every release (libcimba-3.1.2.dll).
+
+### 2026-11-13: 3.1.1
+* Bug fix for Issue #5: Partially fulfilled requests would break FIFO waitlist ordering, 
+  now enforced by storing the initial ranking key in a new cmb_process tiebreaker field.
+* Fixed asymmetric asserts for cmb_buffer_put and _get: Both now forbid zero amounts.
+* Minor wording changes to improve clarity in some internal info logging messages.
+
+### 2026-10-28: 3.1.0
+* Added function cimba_threads_inuse() returning the number of worker threads actually 
+  running at this time.
+* Deprecated cimba_threads_use(), replaced by cimba_threads_set() for clarity.
+
+### 2026-10-25: 3.0.4
+* Fixed a confidence interval width bug in several tutorials
+
+### 2026-10-14: 3.0.3
+* Fixed bug in cmb_random_fmix64, where different pairs of seed and nonce could 
+  theoretically result in overlapping random number sequences, by adding a first 
+  Fibonacci hashing step.
+* Removed some unnecessary memset calls when initializing a hashheap to avoid touching 
+  memory that may not yet have been instantiated by the operating system, giving a 1–2 
+  % performance improvement in hashheap-intensive benchmarks.
+* Cosmetic improvements to tutorials.
+
+### 2026-09-28: 3.0.2
+* Bug fix to tutorial 4. (Statistics errors gave wrong confidence intervals in charts.)
+* Copyright notices updated: No old code still remaining, the 1994–95 dates removed. 
+  (Was true from somewhere in the beta build series, did not check before now.)
+* Documentation updates in tutorial and background sections.
 
 ### 2026-09-22: 3.0.1
 * Bug fix: A multithreaded, purely event-based model would fire an assert from the 

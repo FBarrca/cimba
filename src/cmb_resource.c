@@ -109,22 +109,25 @@ void cmb_resource_initialize(struct cmb_resource *rp, const char *name)
 void cmb_resource_terminate(struct cmb_resource *rp)
 {
     cmb_assert_release(rp != NULL);
-    cmb_assert_release(cmi_hashheap_count(&(rp->guard.priority_queue)) == 0u);
     const struct cmi_resourcebase *rbp = &(rp->core.base);
-    cmb_assert_release((rbp->cookie == CMI_INITIALIZED)
-                    || cmi_memregistry_is_demolishing);
 
-    if (rbp->cookie == CMI_INITIALIZED) {
+    if (!cmi_memregistry_is_abandoning) {
+        cmb_assert_release(cmi_hashheap_count(&(rp->guard.priority_queue)) == 0u);
+        cmb_assert_release(rbp->cookie == CMI_INITIALIZED);
         if (rp->holder != NULL) {
-            resource_drop_holder(&(rp->core), rp->holder);
+            /* Remove from holder's list of held resources */
+            const bool found = cmi_process_remove_holdable(rp->holder,
+                                                    (struct cmi_holdable *)rp);
+            cmb_assert_debug(found);
         }
-
-        cmb_timeseries_terminate(&(rp->history));
-        cmb_resourceguard_terminate(&(rp->guard));
-
-        /* Terminating the parent class will also clear the memregistry item */
-        cmi_holdable_terminate(&(rp->core));
     }
+
+    rp->holder = NULL;
+    cmb_timeseries_terminate(&(rp->history));
+    cmb_resourceguard_terminate(&(rp->guard));
+
+    /* Terminating the parent class will also clear the memregistry item */
+    cmi_holdable_terminate(&(rp->core));
 
     cmb_assert_debug(rbp->cookie == CMI_UNINITIALIZED);
 }
@@ -139,7 +142,7 @@ void cmb_resource_destroy(struct cmb_resource *rp)
     /* Call cmb_resource_terminate first, please */
     cmb_assert_release(rbp->cookie == CMI_UNINITIALIZED);
 
-    if (!cmi_memregistry_is_demolishing) {
+    if (!cmi_memregistry_is_abandoning) {
         /* Destroying normally, remove from register */
         cmi_memregistry_remove(&(rp->destroy));
     }
@@ -238,23 +241,28 @@ int64_t cmb_resource_acquire(struct cmb_resource *rp)
     cmb_assert_release(rp != NULL);
     const struct cmi_resourcebase *rbp = &(rp->core.base);
     cmb_assert_release(rbp->cookie == CMI_INITIALIZED);
-    struct cmb_process *pp = cmb_process_current();
-    cmb_assert_release(pp != NULL);
+
+    struct cmb_process *caller = cmb_process_current();
+    cmb_assert_release(caller != NULL);
+    cmb_assert_debug(caller->tiebreaker == CMI_PROCESS_TB_CLEARED);
+    caller->tiebreaker = CMI_PROCESS_TB_ARMED;
 
     cmb_logger_info(stdout, "Acquiring resource %s", rbp->name);
 
-    /* On the first attempt we may grab only if no one is already queued, so a
-     * new caller never jumps ahead of waiting processes. After we have waited
-     * and been resumed we are the dequeued front of the queue, so we may grab
-     * even with others still waiting behind us. */
-    bool may_grab = cmi_hashheap_is_empty((struct cmi_hashheap *)&(rp->guard));
+    /* On the first attempt we may grab only if no one is already queued and no
+     * grant is "in flight" between the resource guard scheduling the wakeup
+     * event and the process resuming to secure the resource. */
+    const struct cmi_hashheap *hp = (struct cmi_hashheap *)&(rp->guard);
+    bool may_grab = cmi_hashheap_is_empty(hp) && (rp->guard.in_flight == 0u);
 
     for (;;) {
         if ((rp->holder == NULL) && may_grab) {
             /* Free and it is our turn, grab it */
-            resource_grab(rp, pp);
+            resource_grab(rp, caller);
             record_sample(rp);
             cmb_logger_info(stdout, "Acquired %s", rbp->name);
+            caller->tiebreaker = CMI_PROCESS_TB_CLEARED;
+
             return CMB_PROCESS_SUCCESS;
         }
 
@@ -262,11 +270,16 @@ int64_t cmb_resource_acquire(struct cmb_resource *rp)
         const int64_t ret = cmb_resourceguard_wait(&(rp->guard),
                                                    is_available,
                                                    NULL);
+        cmb_assert_debug((caller->tiebreaker != CMI_PROCESS_TB_CLEARED)
+                        && (caller->tiebreaker != CMI_PROCESS_TB_ARMED));
+
         if (ret != CMB_PROCESS_SUCCESS) {
             /* Thrown out by the guard (cancelled, interrupted, timed out) */
             cmb_logger_info(stdout,
                             "Did not acquire %s, code %" PRId64,
                             rbp->name, ret);
+            caller->tiebreaker = CMI_PROCESS_TB_CLEARED;
+
             return ret;
         }
 
@@ -322,51 +335,79 @@ int64_t cmb_resource_preempt(struct cmb_resource *rp)
     const struct cmi_resourcebase *rbp = &(rp->core.base);
     cmb_assert_release(rbp->cookie == CMI_INITIALIZED);
 
-    int64_t ret;
     struct cmb_process *pp = cmb_process_current();
     cmb_assert_release(pp != NULL);
-    const int64_t myprio = pp->priority;
     struct cmi_holdable *hrp = &(rp->core);
     cmb_logger_info(stdout, "Preempting resource %s", hrp->base.name);
 
-    struct cmb_process *victim = rp->holder;
-    cmb_assert_release(victim != cmb_process_current());
-    if (victim == NULL) {
-        /* Easy, grab it */
-        cmb_logger_info(stdout, "Preempt found %s free", hrp->base.name);
-        resource_grab(rp, pp);
-        record_sample(rp);
-        ret = CMB_PROCESS_SUCCESS;
-    }
-    else if (myprio > victim->priority) {
-        /* Kick it out. No record_sample needed, the resource remains occupied. */
-        cmi_process_remove_holdable(victim, hrp);
-        cmi_process_cancel_awaiteds(victim);
-        rp->holder = NULL;
-        (void)cmb_event_schedule(wakeup_event_preempt,
-                                 (void *)victim,
-                                 (void *)CMB_PROCESS_PREEMPTED,
-                                 cmb_time(),
-                                 victim->priority);
+    while (true) {
+        const int64_t myprio = pp->priority;
+        struct cmb_process *victim = rp->holder;
+        cmb_assert_release(victim != cmb_process_current());
 
-        /* Take its place */
-        resource_grab(rp, pp);
-        cmb_logger_info(stdout,
-                       "Preempted %s from process %s",
-                        rbp->name,
-                        victim->name);
-        ret = CMB_PROCESS_SUCCESS;
+        if (victim == NULL) {
+            if (rp->guard.in_flight == 0u) {
+                /* Easy, grab it */
+                cmb_logger_info(stdout, "Preempt found %s free", hrp->base.name);
+                resource_grab(rp, pp);
+                record_sample(rp);
+
+                return CMB_PROCESS_SUCCESS;
+            }
+            else {
+                /* Any resource grant that is already in flight (wakeup event
+                 * scheduled by the resource guard for current time) is past our
+                 * reach, we do not know its priority and can not preempt it once it
+                 * is gone from the guard. Sit tight until signaled. */
+                cmb_logger_info(stdout,
+                     "Resource %s grant already in progress, waiting until resolved",
+                     hrp->base.name);
+
+                /* Temporarily drop our priority to retry at the end of the
+                 * current instant, when any grants in flight have settled. */
+                const int64_t sig = cmi_process_hold_prio(pp, 0.0, INT64_MIN);
+                if (sig != CMB_PROCESS_SUCCESS) {
+                    return sig;
+                }
+
+                /* Loop around, try again */
+            }
+        }
+        else {
+            if (myprio > victim->priority) {
+                /* Kick it out. No record_sample needed, the resource remains occupied. */
+                const bool found = cmi_process_remove_holdable(victim, hrp);
+                cmb_assert_debug(found);
+                cmi_process_cancel_awaiteds(victim);
+                rp->holder = NULL;
+                (void)cmb_event_schedule(wakeup_event_preempt,
+                                         (void *)victim,
+                                         (void *)CMB_PROCESS_PREEMPTED,
+                                         cmb_time(),
+                                         victim->priority);
+
+                /* Take its place */
+                resource_grab(rp, pp);
+                cmb_logger_info(stdout,
+                               "Preempted %s from process %s",
+                                rbp->name,
+                                victim->name);
+
+                return CMB_PROCESS_SUCCESS;
+            }
+            else {
+                cmb_logger_info(stdout,
+                    "%s not preempted, current holder %s priority %" PRId64
+                    " > my priority %" PRId64,
+                    rbp->name, victim->name, victim->priority, myprio);
+
+                break;
+            }
+        }
     }
-    else {
-        /* Wait politely at the front door until resource becomes available */
-        cmb_logger_info(stdout,
-                        "%s not preempted, holder %s priority %" PRId64 " > my priority %" PRId64,
-                         rbp->name,
-                         victim->name,
-                         victim->priority,
-                         myprio);
-        ret = cmb_resource_acquire(rp);
-    }
+
+    /* Wait politely at the front door until resource becomes available */
+    const int64_t ret = cmb_resource_acquire(rp);
 
     return ret;
 }

@@ -60,13 +60,26 @@ struct observer_tag {
 static CMB_THREAD_LOCAL struct cmi_mempool observer_tagpool
     = CMI_MEMPOOL_STATIC_INIT(sizeof(struct observer_tag), 16u);
 
+/*
+ * cmi_resourceguard_tagpool_mark - Test support: the high-water mark of this
+ * thread's observer tag pool, see cmi_process_tagpool_marks().
+ */
+void cmi_resourceguard_tagpool_mark(uint64_t *chunks, uint32_t *rem)
+{
+    cmb_assert_release(chunks != NULL);
+    cmb_assert_release(rem != NULL);
+
+    *chunks = observer_tagpool.chunk_list_cnt;
+    *rem = observer_tagpool.virgin_rem;
+}
+
 /* Counter for assigning hash map handles and ensuring FIFO order */
 static CMB_THREAD_LOCAL uint64_t enqueue_seq = 0u;
 
 /*
  * guard_queue_check - Test if heap_tag *a should go before *b. If so, return true.
- * Higher priority (rank_i64) first, then earlier entry time (rank_d64) for FIFO,
- * then lower enqueue key (hash_key) as a stable tie-break.
+ * Higher priority (rank_i64) first, then FIFO based on the initial hash key
+ * (retained across multiple waits inside an incomplete get, put, etc)
  */
 static bool guard_queue_check(const struct cmi_heap_tag *a,
                               const struct cmi_heap_tag *b)
@@ -74,18 +87,20 @@ static bool guard_queue_check(const struct cmi_heap_tag *a,
     cmb_assert_debug(a != NULL);
     cmb_assert_debug(b != NULL);
 
-    /* Higher priority goes first */
     if (a->rank_i64 != b->rank_i64) {
-        return a->rank_i64 > b->rank_i64;
+        /* Higher priority goes first */
+       return (a->rank_i64 > b->rank_i64);
+    }
+    else if (a->rank_u64 != b->rank_u64) {
+        /* Lower initial hash key goes first for FIFO */
+        return (a->rank_u64 < b->rank_u64);
+    }
+    else {
+        /* Last resort: Rank by hash key for this wait */
+        return (a->hash_key < b->hash_key);
     }
 
-    /* Same priority: earlier queue entry time goes first (FIFO by arrival) */
-    if (a->rank_d64 != b->rank_d64) {
-        return a->rank_d64 < b->rank_d64;
-    }
-
-    /* Same arrival time: lower enqueue key goes first (stable FIFO tie-break) */
-    return a->hash_key < b->hash_key;
+    /* not reached */
 }
 
 /* Start very small and fast, 2^GUARD_INIT_EXP = 8 slots in the initial queue */
@@ -102,12 +117,21 @@ void cmb_resourceguard_initialize(struct cmb_resourceguard *rgp,
                             guard_queue_check);
 
     rgp->guarded_resource = rbp;
+    rgp->in_flight = 0u;
     cmi_slist_initialize(&(rgp->observers));
 }
 
 void cmb_resourceguard_terminate(struct cmb_resourceguard *rgp)
 {
     cmb_assert_release(rgp != NULL);
+
+    /* Return any remaining observer tags. Touches only our own list and the
+     * pool, never the observers themselves, so also safe when abandoning. */
+    while (!cmi_slist_is_empty(&(rgp->observers))) {
+        struct cmi_slist_node *head = cmi_slist_pop(&(rgp->observers));
+        cmi_mempool_free(&observer_tagpool,
+                         cmi_container_of(head, struct observer_tag, listhead));
+    }
 
     cmi_hashheap_terminate((struct cmi_hashheap *)rgp);
 }
@@ -132,49 +156,77 @@ int64_t cmb_resourceguard_wait(struct cmb_resourceguard *rgp,
     struct cmb_process *pp = cmb_process_current();
     cmb_assert_release(pp != NULL);
 
-    const double entry_time = cmb_time();
     const int64_t priority = cmb_process_priority(pp);
-    /* The enqueue key is this entry's identity: the FIFO tie-breaker in the
-     * queue and the handle used to find it again for removal, cancellation, or
-     * reprioritization. Key 0 is reserved to mean "not enqueued". */
+
+    /* The enqueue key is this entry's identity: the handle used to find it
+     * again for removal, cancellation, or reprioritization.
+     * Key 0 is reserved to mean "not enqueued". */
     uint64_t hash_key = ++enqueue_seq;
     if (hash_key == 0u) {
+        /* Looped around, skip */
         hash_key = ++enqueue_seq;
     }
+
+    if (pp->tiebreaker == CMI_PROCESS_TB_ARMED) {
+        /* Not a returning put, get, or similar, store initial hash key */
+        pp->tiebreaker = hash_key;
+    }
+
+    double bits;
+    (void)cmi_memcpy(&bits, &pp->tiebreaker, sizeof bits);
     const uint64_t key = cmi_hashheap_enqueue((struct cmi_hashheap *)rgp,
                                               (void *)pp,
                                               (void *)demand,
                                               (void *)ctx,
                                               NULL,
                                               hash_key,
-                                              entry_time,
+                                              bits,
                                               priority);
 
     /* Record the key on the awaitable so cancel/remove/reprioritize can find
      * this exact entry later given only the process and the guard. */
     struct cmi_process_awaitable *awp = cmi_process_add_awaitable(pp,
                                         CMI_PROCESS_AWAITABLE_RESOURCE, rgp);
-    awp->guard_key = key;
+    awp->await_key = key;
     cmb_logger_info(stdout, "Waits for %s", rgp->guarded_resource->name);
 
     /* Yield to the dispatcher, collect the return signal value when resumed */
     const int64_t sig = (int64_t)cmi_coroutine_yield(NULL);
 
-    /* Back here, possibly much later. Clearly not waiting for this anymore. */
-    (void)cmi_process_remove_awaitable(pp, CMI_PROCESS_AWAITABLE_RESOURCE, rgp);
-    /* Make sure we do not accidentally cancel the wrong event. */
-    if (sig != CMB_PROCESS_SUCCESS) {
-        if (cmi_hashheap_is_enqueued((struct cmi_hashheap *)rgp, key)) {
-            /* Still queued: an ordinary interrupt/timeout while waiting. ALl good. */
-            (void)cmi_hashheap_cancel((struct cmi_hashheap *)rgp, key);
+    /* Back here, possibly much later. Clearly not waiting for this anymore.
+     * Check if it was canceled in the meantime. */
+    bool was_granted = false;
+    const struct cmi_process_awaitable *mine = cmi_process_guard_awaitable(pp, rgp);
+    if (mine != NULL) {
+        cmb_assert_debug(mine == awp);
+        was_granted = mine->granted;
+        const bool found = cmi_process_remove_awaitable(pp,
+                                        CMI_PROCESS_AWAITABLE_RESOURCE, rgp);
+        cmb_assert_debug(found);
+        if (was_granted) {
+            rgp->in_flight--;
         }
-        else if (sig != CMB_PROCESS_CANCELLED) {
-            /* Special case: We were already dequeued (resource to be granted) but are
-             * now resumed by some other signal (e.g. a timeout at the same timestamp)
-             * before the scheduled wakeup event fired and the process actually resumed.
-             * Assumed intentional, so hand the resource opportunity to the next waiter.
-             * Our own grant event is now stale and will be discarded by
-             * wakeup_event_resource_granted's key check. */
+    }
+
+    /* Still queued means our own wakeup has not been issued:
+     * something else resumed us. Leave the queue. */
+    if (cmi_hashheap_is_enqueued((struct cmi_hashheap *)rgp, key)) {
+        if (sig == CMB_PROCESS_SUCCESS) {
+            /* Model error, something sent a confusing signal */
+            cmb_logger_error(stdout,
+                "Still waiting for %s, received unknown CMB_PROCESS_SUCCESS signal",
+                rgp->guarded_resource->name);
+        }
+
+        /* Was a normal interrupt of some kind */
+        (void)cmi_hashheap_cancel((struct cmi_hashheap *)rgp, key);
+    }
+    else if (sig != CMB_PROCESS_SUCCESS) {
+        if (was_granted) {
+            /* Granted but resumed by something else before the grant fired.
+             * Pass the opportunity on to the next waiter. Our own grant event
+             * is now stale and will be discarded by the key check in
+             * wakeup_event_resource_granted. */
             (void)cmb_resourceguard_signal(rgp);
         }
     }
@@ -275,10 +327,14 @@ bool cmb_resourceguard_signal(struct cmb_resourceguard *rgp)
         if ((*demand)(rbp, pp, ctx)) {
             /* Yes, pull the process off the queue and schedule wakeup event */
             cmb_logger_info(stdout, "Scheduling wakeup event for %s", pp->name);
+            struct cmi_process_awaitable *awp = cmi_process_guard_awaitable(pp, rgp);
+            awp->granted = true;
+            rgp->in_flight++;
+
             (void)cmi_hashheap_dequeue(hp);
             /* Make sure we have the right wait target */
             const uint64_t key = cmi_process_guard_key(pp, rgp);
-            cmb_assert_debug(key != UINT64_C(0));
+            cmb_assert_debug(key != 0u);
             const double time = cmb_time();
             const int64_t priority = cmb_process_priority(pp);
             (void)cmb_event_schedule(wakeup_event_resource_granted, pp,
@@ -406,4 +462,28 @@ bool cmb_resourceguard_unregister(struct cmb_resourceguard *rgp,
 
     return false;
 }
+
+/*
+ * cmi_resourceguard_drop - remove the entry if queued and, if granted,
+ * decrement in_flight counter and signal the next waiter
+ */
+bool cmi_resourceguard_drop(struct cmb_resourceguard *rgp,
+                               const uint64_t await_key,
+                               const bool granted)
+{
+    const bool found = cmi_resourceguard_remove_key(rgp, await_key);
+    if (!found && granted) {
+        /* Special handling: Awaitable await_key non-zero, but no matching key found in
+         * resource guard, may indicate that there is a wakeup event already scheduled.
+         * Assumed intentional, so hand the resource opportunity to the next waiter.
+         * The pending grant event is now stale and will be discarded by
+         * wakeup_event_resource_granted's key check with no damage done. */
+        cmb_assert_debug(rgp->in_flight > 0u);
+        rgp->in_flight--;
+        (void)cmb_resourceguard_signal(rgp);
+    }
+
+    return found;
+}
+
 

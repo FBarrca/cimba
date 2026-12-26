@@ -108,7 +108,7 @@ static bool holder_queue_rank(const struct cmi_heap_tag *a,
 static inline uint64_t holder_key(const struct cmb_process *pp)
 {
     cmb_assert_debug(pp != NULL);
-    cmb_assert_debug(pp->handle != UINT64_C(0));
+    cmb_assert_debug(pp->handle != 0u);
     
     return pp->handle;
 }
@@ -213,9 +213,20 @@ void cmb_resourcepool_terminate(struct cmb_resourcepool *rpp)
     cmb_assert_release(rpp != NULL);
     const struct cmi_resourcebase *rbp = &(rpp->core.base);
     cmb_assert_release((rbp->cookie == CMI_INITIALIZED)
-                    || cmi_memregistry_is_demolishing);
+                    || cmi_memregistry_is_abandoning);
 
     if (rbp->cookie == CMI_INITIALIZED) {
+        if (!cmi_memregistry_is_abandoning) {
+            /* Remove our tag from every remaining holder, if any */
+            const struct cmi_hashheap *hhp = &(rpp->holders);
+            for (uint64_t ui = 1u; ui <= hhp->heap_count; ui++) {
+                const struct pool_item *pi = (struct pool_item *)(hhp->heap[ui].item);
+                const bool found = cmi_process_remove_holdable(pi->holder,
+                                                    (struct cmi_holdable *)rpp);
+                cmb_assert_debug(found);
+            }
+        }
+
         cmb_timeseries_terminate(&(rpp->history));
         cmi_hashheap_terminate(&(rpp->holders));
         cmb_resourceguard_terminate(&(rpp->guard));
@@ -237,7 +248,7 @@ void cmb_resourcepool_destroy(struct cmb_resourcepool *rpp)
     /* Please call cmb_resourcepool_terminate first */
     cmb_assert_release(rbp->cookie == CMI_UNINITIALIZED);
 
-    if (!cmi_memregistry_is_demolishing) {
+    if (!cmi_memregistry_is_abandoning) {
         /* Destroying normally, remove from register */
         cmi_memregistry_remove(&(rpp->destroy));
     }
@@ -406,6 +417,7 @@ static void update_record(struct cmb_resourcepool *rpp,
     }
 }
 
+CMB_MAYBE_UNUSED
 static uint64_t sum_holder_items(const struct cmi_hashheap *hhp)
 {
     cmb_assert_debug(hhp != NULL);
@@ -435,6 +447,21 @@ static int64_t acquire_inner(struct cmb_resourcepool *rpp,
     struct cmb_process *caller = cmb_process_current();
     cmb_assert_release(caller != NULL);
 
+    if (preempt) {
+        /* Units in a grant in flight are out of our reach until the grantee
+         * has resumed and recorded them. Those are events scheduled for the
+         * current time, retry after all other events at the current time. */
+        while (rpp->guard.in_flight > 0u) {
+            const int64_t sig = cmi_process_hold_prio(caller, 0.0, INT64_MIN);
+            if (sig != CMB_PROCESS_SUCCESS) {
+                return sig;
+            }
+        }
+    }
+
+    cmb_assert_debug(caller->tiebreaker == CMI_PROCESS_TB_CLEARED);
+    caller->tiebreaker = CMI_PROCESS_TB_ARMED;
+
     /* Does the caller already hold some? */
     uint64_t initially_held = 0u;
     struct cmi_hashheap *hhp = &(rpp->holders);
@@ -450,14 +477,18 @@ static int64_t acquire_inner(struct cmb_resourcepool *rpp,
     cmb_logger_info(stdout, "Has %" PRIu64 ", requests %" PRIu64 " from %s",
                     initially_held, req_amount, rbp->name);
 
-    /*
-     * Greedy approach, first grab what is available, then preempt from lower
+    /* First attempt: take nothing while others are queued or a grant is in
+     * flight. Once resumed by our own grant we are the front, and may grab. */
+    bool may_grab = cmi_hashheap_is_empty((struct cmi_hashheap *)&(rpp->guard))
+                    && (rpp->guard.in_flight == 0u);
+
+    /* Greedy approach, first grab what is available, then preempt from lower
      * priority processes (if allowed), finally wait in line for the remaining
-     * amount if any.
-     */
+     * amount if any.    */
     uint64_t rem_claim = req_amount;
+
     while (true) {
-        const uint64_t available = rpp->capacity - rpp->in_use;
+        const uint64_t available = may_grab ? (rpp->capacity - rpp->in_use) : 0u;
 
         /* First, take anything that is available already */
         if (available >= rem_claim) {
@@ -475,6 +506,7 @@ static int64_t acquire_inner(struct cmb_resourcepool *rpp,
 
             /* In case someone else can use the leftovers */
             cmb_resourceguard_signal(&(rpp->guard));
+            caller->tiebreaker = CMI_PROCESS_TB_CLEARED;
 
             return CMB_PROCESS_SUCCESS;
         }
@@ -510,6 +542,7 @@ static int64_t acquire_inner(struct cmb_resourcepool *rpp,
                 const struct cmi_holdable *hrp = (struct cmi_holdable *)rpp;
                 const bool found = cmi_process_remove_holdable(victim, hrp);
                 cmb_assert_debug(found == true);
+
                 /* It may be waiting for more, cancel that */
                 cmi_process_cancel_awaiteds(victim);
 
@@ -544,6 +577,7 @@ static int64_t acquire_inner(struct cmb_resourcepool *rpp,
 
                     /* In case someone else can use the leftovers */
                     cmb_resourceguard_signal(&(rpp->guard));
+                    caller->tiebreaker = CMI_PROCESS_TB_CLEARED;
 
                     return CMB_PROCESS_SUCCESS;
                 }
@@ -557,31 +591,23 @@ static int64_t acquire_inner(struct cmb_resourcepool *rpp,
         /* Wait at the front door until some more becomes available  */
         cmb_assert_debug(rem_claim > 0u);
         const int64_t sig = cmb_resourceguard_wait(&(rpp->guard), is_available, NULL);
-        if (sig == CMB_PROCESS_PREEMPTED) {
-            /* Got thrown out instead, unwind. */
-            cmb_logger_info(stdout, "Preempted, returning empty-handed");
-
-            return sig;
-        }
-        else if (sig != CMB_PROCESS_SUCCESS) {
+        if (sig != CMB_PROCESS_SUCCESS) {
             cmb_logger_info(stdout,
-                            "Interrupted by signal %" PRId64 ", returning unchanged",
+                            "Interrupted by signal %" PRId64 ", rolling back this request",
                             sig);
-            if (initially_held > 0u) {
+            uint64_t putback = 0u;
+            if (cmi_hash_find_index(hhp, key) == 0u) {
+                /* No record left: preempted from this very pool, which took
+                 * everything we held here. Nothing to put back. */
+                cmb_logger_info(stdout, "Lost all holdings in %s", rbp->name);
+            }
+            else if (initially_held > 0u) {
                 /* Put back the difference. It had some, there should be a record */
-                const uint64_t surplus = reset_holder(hhp, caller, initially_held);
-                rpp->in_use -= surplus;
-                cmb_assert_debug(rpp->in_use <= rpp->capacity);
-                record_sample(rpp);
-
-                cmb_resourceguard_signal(&(rpp->guard));
+                putback = reset_holder(hhp, caller, initially_held);
             }
             else {
                 /* Had nothing, put back all. */
-                const uint64_t holds_now = cmb_resourcepool_held(rpp, caller);
-                rpp->in_use -= holds_now;
-                cmb_assert_debug(rpp->in_use <= rpp->capacity);
-                record_sample(rpp);
+                putback = cmb_resourcepool_held(rpp, caller);
 
                 /* There may be a record created during this call, delete it */
                 const struct cmi_holdable *hrp = (struct cmi_holdable *)rpp;
@@ -593,11 +619,21 @@ static int64_t acquire_inner(struct cmb_resourcepool *rpp,
                 }
             }
 
+            rpp->in_use -= putback;
             cmb_assert_debug(rpp->in_use <= rpp->capacity);
             cmb_assert_debug(sum_holder_items(hhp) == rpp->in_use);
+            if (putback > 0u) {
+                record_sample(rpp);
+            }
+
+            cmb_resourceguard_signal(&(rpp->guard));
+            caller->tiebreaker = CMI_PROCESS_TB_CLEARED;
 
             return sig;
         }
+
+        /* Looping around, gloves off */
+        may_grab = true;
     }
 }
 

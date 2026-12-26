@@ -83,8 +83,8 @@ cimba_lib = library('cimba',
                     include_directories : [inc_api, inc_int],
                     dependencies : [project_deps, codegen_deps],
                     install : true,
-                    version : meson.project_version(),
-                    soversion : '1',
+                    version : '.'.join(ver_core),
+                    soversion : '.'.join(ver_core),
                     c_args : cimba_lto_args,
                     override_options : cimba_lto
 )

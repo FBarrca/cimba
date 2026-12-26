@@ -12,3 +12,6 @@ Cimba documentation
     tutorial
     background
     api/library_root
+
+.. image:: https://zenodo.org/badge/1044537259.svg
+  :target: https://doi.org/10.5281/zenodo.24199885

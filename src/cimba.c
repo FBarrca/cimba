@@ -6,7 +6,7 @@
  * worker threads equal to the number of logical cores on the machine, then let
  * these pull and execute trials from the experiment array.
  *
- * Copyright (c) Asbjørn M. Bonvik 1994, 1995, 2025-2026.
+ * Copyright (c) Asbjørn M. Bonvik 2025-2026.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -53,6 +53,7 @@ static size_t cmg_trial_struct_sz;
 static cimba_trial_func *cmg_trial_func = NULL;
 static uint64_t cmg_total_trials;
 static uint32_t cmg_worker_threads = 0u;
+static uint32_t cmg_threads_inuse = 0u;
 static cimba_thread_init_func *cmg_thread_init_func = NULL;
 static void *cmg_thread_init_usrarg = NULL;
 static cimba_thread_exit_func *cmg_thread_exit_func = NULL;
@@ -72,7 +73,7 @@ cmi_once_t cmg_atexit_armed = CMI_ONCE_INIT;
 CMB_THREAD_LOCAL void *cmi_thread_context = NULL;
 
 /* Index of the current thread, if any */
-CMB_THREAD_LOCAL uint64_t cmi_thread_id = UINT64_C(0);
+CMB_THREAD_LOCAL uint64_t cmi_thread_id = 0u;
 
 /* For recovering from trial-ending cmb_logger_error calls */
 CMB_THREAD_LOCAL bool cmi_recovery_armed = false;
@@ -82,6 +83,7 @@ static uint64_t leaking_trials;
 
 static CMB_THREAD_LOCAL cimba_trial_cleanup_func *trial_cleanup_func = NULL;
 static CMB_THREAD_LOCAL void *trial_cleanup_arg = NULL;
+static CMB_THREAD_LOCAL volatile uintptr_t *recovery_floor_p;
 
 #if CMI_OS == CMI_WINDOWS && CMI_ARCH == CMI_AMD64
 /* Use the CRT context on Win64: older Clang builtins save an incorrect frame
@@ -105,9 +107,10 @@ static CMB_THREAD_LOCAL intptr_t recovery_buf[5];
 #define recovery_jump()  __builtin_longjmp((void **)recovery_buf, 1)
 #endif
 
-extern void cmi_coroutine_recovery_prepare(void *stack_marker);
+extern uintptr_t cmi_coroutine_recovery_prepare(void *stack_marker);
 extern void cmi_coroutine_recovery_finalize(void *stack_marker);
 
+extern void cmi_condition_thread_cleanup(void);
 extern void cmi_coroutine_thread_cleanup(void);
 extern void cmi_event_thread_cleanup(void);
 extern void cmi_hashheap_thread_cleanup(void);
@@ -138,6 +141,7 @@ static void thread_pthread_cleanup(void *arg)
     cmb_unused(arg);
 
     /* The sequence is important here, mempools last */
+    cmi_condition_thread_cleanup();
     cmi_hashheap_thread_cleanup();
     cmi_event_thread_cleanup();
     cmi_coroutine_thread_cleanup();
@@ -154,6 +158,7 @@ static void thread_pthread_cleanup(void *arg)
 static void thread_main_cleanup(void)
 {
     if (cmi_coroutine_current() == cmi_coroutine_main()) {
+        cmi_condition_thread_cleanup();
         cmi_hashheap_thread_cleanup();
         cmi_event_thread_cleanup();
         cmi_coroutine_thread_cleanup();
@@ -195,6 +200,7 @@ uint64_t cimba_thread_id(void)
     return cmi_thread_id;
 }
 
+/* Returns the total number of threads to use */
 uint32_t cimba_threads_num(void)
 {
     const uint32_t n_threads = __atomic_load_n(&cmg_worker_threads, __ATOMIC_RELAXED);
@@ -204,7 +210,14 @@ uint32_t cimba_threads_num(void)
     return r;
 }
 
-uint32_t cimba_threads_use(const uint32_t n_threads)
+uint32_t cimba_threads_inuse(void)
+{
+    const uint32_t r = __atomic_load_n(&cmg_threads_inuse, __ATOMIC_RELAXED);
+
+    return r;
+}
+
+uint32_t cimba_threads_set(const uint32_t n_threads)
 {
     __atomic_store_n(&cmg_worker_threads, n_threads, __ATOMIC_RELAXED);
 
@@ -250,7 +263,7 @@ CMB_NORETURN
 void cimba_trial_abandon(void)
 {
     if (cmi_recovery_armed) {
-        cmi_coroutine_recovery_prepare(NULL);
+        *recovery_floor_p = cmi_coroutine_recovery_prepare(__builtin_frame_address(0));
         recovery_jump();
     }
     else {
@@ -280,6 +293,24 @@ static void thread_exit_wrapper(void *context)
  * the event-layer counterpart to cmi_coroutine_reset_to_main(). */
 extern void cmi_event_queue_reset(void);
 
+/* Helper function to recover from an abandoned trial. There may be objects in the
+ * memregistry that live on the soon-to-be-unrolled stack. To avoid overwriting
+ * those before they are terminated, we allocate a stack frame in safe distance
+ * to execute the recovery. */
+static void recover_abandoned_trial(void *marker)
+{
+    /* Sort out any ASan/TSan/OS concerns */
+    cmi_coroutine_recovery_finalize(marker);
+
+    /* Execute the user-defined trial cleanup function, if any */
+    if (trial_cleanup_func != NULL) {
+        (*trial_cleanup_func)(trial_cleanup_arg);
+    }
+
+    /* Execute all registered `cmb_` destructors in LIFO sequence */
+    cmi_memregistry_cleanup();
+}
+
 /*
  * thread_worker_func - The function passed to pthread_create. It finds the next
  * available trial from the experiment array, executes it, and repeats. If no
@@ -292,6 +323,7 @@ static void *thread_worker_func(void *arg)
     cmi_thread_id = tid;
     /* A trial may allocate no Cimba objects, leaving the lazy registry empty. */
     cmi_dlist_initialize(&cmi_memregistry);
+    (void)__atomic_add_fetch(&cmg_threads_inuse, 1, __ATOMIC_RELAXED);
 
     /* Any user-defined initialization needed? */
     if (cmg_thread_init_func != NULL) {
@@ -306,6 +338,10 @@ static void *thread_worker_func(void *arg)
     pthread_cleanup_push(thread_exit_wrapper, cmi_thread_context);
 #endif
 
+    /* A stack marker for any abandoned trials */
+    volatile uintptr_t recovery_floor = 0u;
+    recovery_floor_p = &recovery_floor;
+
     while (true) {
         /* Using GCC/Clang __atomic built-in rather than C11 stdatomic.h due to
          * clangd false positives with no clean workaround */
@@ -319,6 +355,7 @@ static void *thread_worker_func(void *arg)
 
         cmi_recovery_armed = true;
         if (recovery_set() == 0) {
+            /* Proceeding normally after arming the setjmp, run the trial */
             if (cmg_trial_func != NULL) {
                 /* Normal usage, a common function, multiple data */
                 (*cmg_trial_func)(trial);
@@ -345,17 +382,23 @@ static void *thread_worker_func(void *arg)
         else {
             /* The trial abandoned via longjmp. That returned us to the main
              * thread stack from whatever coroutine was running. Restore this
-             * thread's per-trial stack state bookkeeping, with the address of
-             * a local variable in this stack frame as a high-water marker. */
-            cmi_coroutine_recovery_finalize(&trial);
-
-            /* Execute the user-defined trial cleanup function, if any */
-            if (trial_cleanup_func != NULL) {
-                (*trial_cleanup_func)(trial_cleanup_arg);
+             * thread's per-trial stack state bookkeeping, with this stack frame
+             * as the high-water marker. */
+            const uintptr_t top = (uintptr_t)__builtin_frame_address(0);
+            const uintptr_t floor = recovery_floor;
+            const size_t n = (floor != 0u && floor < top) ?
+                              (size_t)(top - floor) + 256u : 1u;
+            {
+                /* Temporary scope to zoom past anything still on the stack */
+                volatile unsigned char pad[n];
+                /* Do not initialize the pad, leaving anything in it untouched,
+                 * but touch it to make sure it is in place before the call. */
+                pad[0] = 0u;
+                /* Execute helper in a stack frame below the just-abandoned */
+                recover_abandoned_trial((void *)top);
+                /* Ensure that it is not optimized away by a too-clever compiler */
+                cmb_unused(pad[0]);
             }
-
-            /* Execute all registered `cmb_` destructors in LIFO sequence */
-            cmi_memregistry_cleanup();
 
             /* Increment the failure counter across all worker threads */
             (void)__atomic_fetch_add(&failed_trials, 1, __ATOMIC_RELAXED);
@@ -379,6 +422,8 @@ static void *thread_worker_func(void *arg)
     pthread_cleanup_pop(1);
 #endif
 
+    (void)__atomic_sub_fetch(&cmg_threads_inuse, 1, __ATOMIC_RELAXED);
+
     return NULL;
 }
 
@@ -399,6 +444,10 @@ uint64_t cimba_run(void *your_experiment_array,
     cmb_assert_release(your_experiment_array != NULL);
     cmb_assert_release(num_trials > 0u);
     cmb_assert_release(trial_struct_size > 0u);
+    /* Note that (your_trial_func == NULL) is valid, see thread_worker_func. */
+
+    /* Cannot be called from inside a trial, would deadlock next */
+    cmb_assert_release(!cmi_recovery_armed);
 
     /* A mutex to make sure the Cimba globals are protected */
     cmi_mutex_lock(&cmg_experiment_mutex);
@@ -414,7 +463,11 @@ uint64_t cimba_run(void *your_experiment_array,
     leaking_trials = 0u;
 
     /* Start the worker threads and let them help themselves to the trials */
-    const uint32_t nthreads = (cmg_worker_threads == 0u) ? cmi_cpu_cores() : cmg_worker_threads;
+    uint32_t nthreads = (cmg_worker_threads == 0u) ? cmi_cpu_cores() : cmg_worker_threads;
+    if (nthreads > num_trials) {
+        nthreads = (uint32_t)num_trials;
+    }
+
     cmi_thread_t *threads = cmi_calloc(nthreads, sizeof(*threads));
     for (uint64_t ui = 0u; ui < nthreads; ui++) {
         /* A failure here will be fatal, so check */

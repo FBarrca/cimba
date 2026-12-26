@@ -40,7 +40,7 @@ void end_sim_evnt(void *subject, void *object)
     cmb_process_stop(sim->srv, NULL);
 }
 
-static void start_rec(void *subject, void *object)
+static void start_rec_evnt(void *subject, void *object)
 {
     cmb_unused(subject);
     cmb_assert_debug(object != NULL);
@@ -50,7 +50,7 @@ static void start_rec(void *subject, void *object)
     cmb_buffer_recording_start(sim->que);
 }
 
-static void stop_rec(void *subject, void *object)
+static void stop_rec_evnt(void *subject, void *object)
 {
     cmb_unused(subject);
     cmb_assert_debug(object != NULL);
@@ -137,9 +137,9 @@ void run_MM1_trial(void *vtrl)
     cmb_process_start(ctx.sim->srv);
 
     double t = trl->warmup_s;
-    cmb_event_schedule(start_rec, NULL, &ctx, t, 0);
+    cmb_event_schedule(start_rec_evnt, NULL, &ctx, t, 0);
     t += trl->duration_s;
-    cmb_event_schedule(stop_rec, NULL, &ctx, t, 0);
+    cmb_event_schedule(stop_rec_evnt, NULL, &ctx, t, 0);
     cmb_event_schedule(end_sim_evnt, NULL, &ctx, t, -100);
 
     cmb_event_queue_execute();
@@ -202,7 +202,7 @@ int main(void)
         rho += rho_step;
     }
 
-    printf("Executing experiment\n");
+    printf("Executing experiment, %u trials\n", n_trials);
     cimba_run(experiment, n_trials, sizeof(*experiment), run_MM1_trial);
 
     printf("Finished experiment, writing results to file\n");
@@ -224,8 +224,9 @@ int main(void)
         cmb_assert_debug(cmb_datasummary_count(&cds) == n_reps);
         const double sample_avg = cmb_datasummary_mean(&cds);
         const double sample_sd = cmb_datasummary_stddev(&cds);
+        const double sample_n = (double)cmb_datasummary_count(&cds);
         const double t_crit = 2.228;
-        fprintf(datafp, "%f\t%f\t%f\n", rho_used, sample_avg, t_crit * sample_sd);
+        fprintf(datafp, "%f\t%f\t%f\n", rho_used, sample_avg, t_crit * sample_sd / sqrt(sample_n));
         cmb_datasummary_terminate(&cds);
     }
 
@@ -253,6 +254,7 @@ void write_gnuplot_commands(void)
     fprintf(cmdfp, "set yrange [0:50]\n");
     fprintf(cmdfp, "f(x) = x**2 / (1.0 - x)\n");
     fprintf(cmdfp, "datafile = 'tut_1_6.dat'\n");
+    fprintf(cmdfp, "set samples 500\n");
     fprintf(cmdfp, "plot datafile with yerrorbars lc rgb \"black\", \\\n");
     fprintf(cmdfp, "        f(x) title \"M/M/1\" with lines lw 2 lc rgb \"gray\"\n");
 

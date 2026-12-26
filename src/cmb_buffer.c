@@ -27,6 +27,7 @@
 #include "cmb_logger.h"
 
 #include "cmi_memutils.h"
+#include "cmi_process.h"
 
 /*
  * cmb_buffer_create - Allocate memory for a buffer object.
@@ -92,7 +93,7 @@ void cmb_buffer_terminate(struct cmb_buffer *bp)
     cmb_assert_release(bp != NULL);
     const struct cmi_resourcebase *rbp = &(bp->base);
     cmb_assert_release(rbp->cookie == CMI_INITIALIZED
-                    || cmi_memregistry_is_demolishing);
+                    || cmi_memregistry_is_abandoning);
 
     if (rbp->cookie == CMI_INITIALIZED) {
         bp->is_recording = false;
@@ -117,7 +118,7 @@ void cmb_buffer_destroy(struct cmb_buffer *bp)
     /* Call cmb_buffer_terminate first, please */
     cmb_assert_release(rbp->cookie == CMI_UNINITIALIZED);
 
-    if (!cmi_memregistry_is_demolishing) {
+    if (!cmi_memregistry_is_abandoning) {
         /* Destroying normally, remove from register */
         cmi_memregistry_remove(&(bp->destroy));
     }
@@ -218,20 +219,12 @@ void cmb_buffer_print_report(struct cmb_buffer *bp, FILE *fp) {
 /*
  * cmb_buffer_get - Request and, if necessary, wait for an amount of the
  * buffer resource.
- *
- * Note that the amount argument is a pointer to where the amount is stored.
- * The return value CMB_PROCESS_SUCCESS (0) indicates that all went well and
- * the value *amount equals the requested amount.
- *
- * If the call was interrupted for some reason, it will be partially fulfilled,
- * and *amount will be the quantity obtained before interrupted. The return
- * value is the interrupt signal received, some value other than
- * CMB_PROCESS_SUCCESS.
  */
 int64_t cmb_buffer_get(struct cmb_buffer *bp, uint64_t *amntp)
 {
     cmb_assert_release(bp != NULL);
     cmb_assert_release(amntp != NULL);
+    cmb_assert_release(*amntp > 0u);
 
     struct cmi_resourcebase *rbp = (struct cmi_resourcebase *)bp;
     cmb_assert_release(rbp->cookie == CMI_INITIALIZED);
@@ -239,17 +232,22 @@ int64_t cmb_buffer_get(struct cmb_buffer *bp, uint64_t *amntp)
     const uint64_t init_claim = *amntp;
     uint64_t rem_claim = *amntp;
     *amntp = 0u;
+
+    struct cmb_process *caller = NULL;
+    const struct cmi_hashheap *hp = (struct cmi_hashheap *)&(bp->front_guard);
+    bool may_grab = cmi_hashheap_is_empty(hp) && (bp->front_guard.in_flight == 0u);
+
     while (true) {
         cmb_assert_debug(bp->level <= bp->capacity);
         cmb_logger_info(stdout, "Gets %" PRIu64 " from %s, level %" PRIu64,
                         rem_claim, rbp->name, bp->level);
-        if (bp->level >= rem_claim) {
+        if ((bp->level >= rem_claim) && may_grab) {
             /* Grab what we need */
             bp->level -= rem_claim;
             record_sample(bp);
             *amntp += rem_claim;
             cmb_logger_info(stdout,
-                            "Success, %" PRIu64 " was available, got %" PRIu64,
+                            "Success, %" PRIu64 " was available, got all %" PRIu64,
                             rem_claim, *amntp);
 
             cmb_assert_debug(bp->level <= bp->capacity);
@@ -259,9 +257,13 @@ int64_t cmb_buffer_get(struct cmb_buffer *bp, uint64_t *amntp)
                 cmb_resourceguard_signal(&(bp->front_guard));
             }
 
+            if (caller != NULL) {
+                caller->tiebreaker = CMI_PROCESS_TB_CLEARED;
+            }
+
             return CMB_PROCESS_SUCCESS;
         }
-        else if (bp->level > 0u) {
+        else if ((bp->level > 0u) && may_grab) {
             /* Grab what is there */
             const uint64_t grab = bp->level;
             bp->level = 0u;
@@ -269,14 +271,24 @@ int64_t cmb_buffer_get(struct cmb_buffer *bp, uint64_t *amntp)
             *amntp += grab;
             rem_claim -= grab;
             cmb_logger_info(stdout,
-                            "Grabbed %" PRIu64 ", has %" PRIu64,
+                            "Got %" PRIu64 ", has %" PRIu64,
                             grab, *amntp);
 
             cmb_assert_debug(bp->level <= bp->capacity);
             cmb_resourceguard_signal(&(bp->rear_guard));
         }
 
-        /* Wait at the front door until some more becomes available  */
+        /* Wait at the front door until some more becomes available.
+         * Getting here if called from the dispatcher will not end well. */
+        if (caller == NULL) {
+            /* First wait of this request: arm the tiebreaker once, so that any
+             * later waits in this same request keep the original queue place */
+            caller = cmb_process_current();
+            cmb_assert_release(caller != NULL);
+            cmb_assert_debug(caller->tiebreaker == CMI_PROCESS_TB_CLEARED);
+            caller->tiebreaker = CMI_PROCESS_TB_ARMED;
+        }
+
         cmb_assert_debug(rem_claim > 0u);
         cmb_logger_info(stdout, "Waiting for more, level now %" PRIu64,
                         bp->level);
@@ -284,16 +296,19 @@ int64_t cmb_buffer_get(struct cmb_buffer *bp, uint64_t *amntp)
         const int64_t sig = cmb_resourceguard_wait(&(bp->front_guard),
                                                    buffer_has_content,
                                                    NULL);
+
         if (sig == CMB_PROCESS_SUCCESS) {
             cmb_logger_info(stdout,"Returned successfully from wait");
+            may_grab = true;
         }
         else {
             cmb_logger_info(stdout,
-                            "Wait interrupted by signal %" PRIi64 " wanted %" PRIu64 ", returns with %" PRIu64,
+                            "Wait interrupted by signal %" PRIi64 " wanted %"
+                            PRIu64 ", returns with %" PRIu64,
                             sig, init_claim, *amntp);
-
             cmb_assert_debug(bp->level <= bp->capacity);
             cmb_assert_debug(*amntp <= init_claim);
+            caller->tiebreaker = CMI_PROCESS_TB_CLEARED;
 
             return sig;
         }
@@ -303,15 +318,6 @@ int64_t cmb_buffer_get(struct cmb_buffer *bp, uint64_t *amntp)
 /*
  * cmb_buffer_put - Put a non-zero amount of the resource into the buffer,
  * waiting for free space if necessary.
- *
- * Note that the amount argument is a pointer to where the amount is stored.
- * The return value CMB_PROCESS_NORMAL (0) indicates that all went well and
- * the value *amntp now equals zero.
- *
- * If the call was interrupted for some reason, it will be partially fulfilled,
- * and *amntp will be the quantity remaining when interrupted. The return
- * value is the interrupt signal received, some value other than
- * CMB_PROCESS_NORMAL.
  */
 int64_t cmb_buffer_put(struct cmb_buffer *bp, uint64_t *amntp)
 {
@@ -321,13 +327,19 @@ int64_t cmb_buffer_put(struct cmb_buffer *bp, uint64_t *amntp)
 
     struct cmi_resourcebase *rbp = (struct cmi_resourcebase *)bp;
     cmb_assert_release(rbp->cookie == CMI_INITIALIZED);
+
     const uint64_t init_claim = *amntp;
     uint64_t rem_claim = *amntp;
+
+    struct cmb_process *caller = NULL;
+    const struct cmi_hashheap *hp = (struct cmi_hashheap *)&(bp->rear_guard);
+    bool may_push = cmi_hashheap_is_empty(hp) && (bp->rear_guard.in_flight == 0u);
+
     while (true) {
         cmb_assert_debug(bp->level <= bp->capacity);
         cmb_logger_info(stdout, "Puts %" PRIu64 " into %s, level %" PRIu64,
                         rem_claim, rbp->name, bp->level);
-        if ((bp->capacity - bp->level) >= rem_claim) {
+        if (((bp->capacity - bp->level) >= rem_claim) && may_push) {
             /* Push the remainder into the buffer */
             bp->level += rem_claim;
             record_sample(bp);
@@ -343,9 +355,13 @@ int64_t cmb_buffer_put(struct cmb_buffer *bp, uint64_t *amntp)
                 cmb_resourceguard_signal(&(bp->rear_guard));
             }
 
+            if (caller != NULL) {
+                caller->tiebreaker = CMI_PROCESS_TB_CLEARED;
+            }
+
             return CMB_PROCESS_SUCCESS;
         }
-        else if (bp->level < bp->capacity) {
+        else if ((bp->level < bp->capacity) && may_push) {
             /* Fill 'er up */
             const uint64_t grab = bp->capacity - bp->level;
             bp->level = bp->capacity;
@@ -353,13 +369,22 @@ int64_t cmb_buffer_put(struct cmb_buffer *bp, uint64_t *amntp)
             *amntp -= grab;
             rem_claim -= grab;
             cmb_logger_info(stdout,
-                            "Pushed in %" PRIu64 ", still has %" PRIu64 " remaining",
+                            "Put in %" PRIu64 ", still has %" PRIu64 " remaining",
                             grab,  *amntp);
 
             cmb_resourceguard_signal(&(bp->front_guard));
         }
 
-        /* Wait at the back door until some more becomes available  */
+        /* Wait at the back door until some more space becomes available  */
+        if (caller == NULL) {
+            /* First wait of this request: arm the tiebreaker once, so that any
+             * later waits in this same request keep the original queue place */
+            caller = cmb_process_current();
+            cmb_assert_release(caller != NULL);
+            cmb_assert_debug(caller->tiebreaker == CMI_PROCESS_TB_CLEARED);
+            caller->tiebreaker = CMI_PROCESS_TB_ARMED;
+        }
+
         cmb_assert_debug(rem_claim > 0u);
         cmb_logger_info(stdout, "Waiting for space, level %" PRIu64, bp->level);
         cmb_resourceguard_signal(&(bp->front_guard));
@@ -367,19 +392,20 @@ int64_t cmb_buffer_put(struct cmb_buffer *bp, uint64_t *amntp)
                                                    buffer_has_space,
                                                    NULL);
         if (sig == CMB_PROCESS_SUCCESS) {
-            cmb_logger_info(stdout,"Returned successfully from wait");
+            cmb_logger_info(stdout,"Trying again");
+            may_push = true;
         }
         else {
             cmb_logger_info(stdout,
-                            "Wait interrupted by signal %" PRIi64 ", had %" PRIu64 ", returns with %" PRIu64 " left",
+                            "Wait interrupted by signal %" PRIi64 ", had %"
+                            PRIu64 ", returns with %" PRIu64 " left",
                             sig, init_claim, *amntp);
 
             cmb_assert_debug(bp->level <= bp->capacity);
             cmb_assert_debug(*amntp <= init_claim);
+            caller->tiebreaker = CMI_PROCESS_TB_CLEARED;
 
             return sig;
         }
     }
 }
-
-

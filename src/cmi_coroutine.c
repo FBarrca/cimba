@@ -319,24 +319,25 @@ void cmi_coroutine_exit(void *retval)
 }
 
 /*
- * cmi_coroutine_stop - End some coroutine. Equivalent to
- * cmi_coroutine_exit(NULL) if called on itself.
+ * cmi_coroutine_stop - End some coroutine.
  */
 void cmi_coroutine_stop(struct cmi_coroutine *cp, void *retval)
 {
     cmb_assert_release(cp != NULL);
-    cmb_assert_release(cp->status == CMI_COROUTINE_RUNNING);
-    cmb_assert_debug(cmi_coroutine_stack_valid(cp));
-    cmb_assert_debug(cmi_coroutine_registers_valid(cp));
+    cmb_assert_release((cp->status == CMI_COROUTINE_RUNNING)
+                       || (cp->status == CMI_COROUTINE_INITIALIZED));
 
-    if (cp == cmi_coroutine_current()) {
-        cmi_coroutine_exit(retval);
+    if (cp->status == CMI_COROUTINE_RUNNING) {
+        cmb_assert_debug(cmi_coroutine_stack_valid(cp));
+        cmb_assert_debug(cmi_coroutine_registers_valid(cp));
+        if (cp == cmi_coroutine_current()) {
+            cmi_coroutine_exit(retval);
+        }
     }
-    else {
-        /* Not the current coroutine, control continues in the caller */
-        cp->exit_value = retval;
-        cp->status = CMI_COROUTINE_FINISHED;
-    }
+
+    /* Not the current coroutine (or never started), control continues here */
+    cp->exit_value = retval;
+    cp->status = CMI_COROUTINE_FINISHED;
 }
 
 /*
@@ -468,22 +469,25 @@ void cmi_coroutine_thread_cleanup(void)
 extern void cmi_coroutine_os_adopt_stack(const struct cmi_coroutine *cp);
 
 /* Prepare ASAN for a sudden change of coroutine context.
- * Argument unused now, reserved for possible future use. */
-void cmi_coroutine_recovery_prepare(void *stack_marker)
+ * The argument is an address in the caller's own stack frame.
+ */
+uintptr_t  cmi_coroutine_recovery_prepare(void *stack_marker)
 {
-    cmb_unused(stack_marker);
-
     if (coroutine_main == NULL || coroutine_current == coroutine_main) {
         /* Either no coroutine has run yet on this thread, or this was called
          * from the main coroutine. In either case, the current stack is already
          * the main stack, no action needed. */
-        return;
+        return (uintptr_t)stack_marker;
     }
+    else {
+        /* Prepare ASan that things will be happening to the stack */
+        cmi_asan_start_switch(NULL,
+                              coroutine_main->stack_limit,
+                              (size_t)(coroutine_main->stack_base
+                                       - coroutine_main->stack_limit));
 
-    cmi_asan_start_switch(NULL,
-                          coroutine_main->stack_limit,
-                          (size_t)(coroutine_main->stack_base
-                                   - coroutine_main->stack_limit));
+        return (uintptr_t)coroutine_main->stack_pointer;
+    }
 }
 
 /* Clean up after an abandoned trial */
