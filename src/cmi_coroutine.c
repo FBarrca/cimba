@@ -468,7 +468,7 @@ void cmi_coroutine_thread_cleanup(void)
 /* Install cp's stack as the OS-current stack (Windows: TEB fields; Linux: no-op) */
 extern void cmi_coroutine_os_adopt_stack(const struct cmi_coroutine *cp);
 
-/* Prepare ASAN for a sudden change of coroutine context.
+/* Prepare ASAN and the OS for a sudden change of coroutine context.
  * The argument is an address in the caller's own stack frame.
  */
 uintptr_t  cmi_coroutine_recovery_prepare(void *stack_marker)
@@ -485,6 +485,11 @@ uintptr_t  cmi_coroutine_recovery_prepare(void *stack_marker)
                               coroutine_main->stack_limit,
                               (size_t)(coroutine_main->stack_base
                                        - coroutine_main->stack_limit));
+
+        /* Restore the OS-specific bookkeeping that longjmp skips, e.g. TEB.
+         * It has to be right on arrival: the first thing done there is to
+         * reserve stack space, which Windows probes from the recorded limit. */
+        cmi_coroutine_os_adopt_stack(coroutine_main);
 
         return (uintptr_t)coroutine_main->stack_pointer;
     }
@@ -511,9 +516,6 @@ void cmi_coroutine_recovery_finalize(void *stack_marker)
 
     /* TSan: We are back on the thread's own fiber. */
     cmi_tsan_switch_fiber(coroutine_main->tsan_fiber);
-
-    /* Restore any OS-specific  bookkeeping that longjmp skipped, e.g. TEB */
-    cmi_coroutine_os_adopt_stack(coroutine_main);
 
     /* We should be safe now, officially declare that we are in main */
     coroutine_current = coroutine_main;
