@@ -33,6 +33,7 @@
 
 #include "cmi_memutils.h"
 #include "cmi_process.h"
+#include "cmi_resourceguard.h"
 
 /* The initial heap size will be 2^INITIAL_QUEUE_SIZE */
 #define INITIAL_QUEUE_SIZE 3u
@@ -245,8 +246,7 @@ int64_t cmb_priorityqueue_get(struct cmb_priorityqueue *pqp, void **objectloc)
                     ((struct cmi_resourcebase *)pqp)->name, pqp->queue.heap_count);
 
     struct cmb_process *caller = NULL;
-    const struct cmi_hashheap *hp = (struct cmi_hashheap *)&(pqp->front_guard);
-    bool may_grab = cmi_hashheap_is_empty(hp) && (pqp->front_guard.in_flight == 0u);
+    bool may_grab = cmi_resourceguard_may_pass(&(pqp->front_guard));
 
     while (true) {
         cmb_assert_debug(pqp->queue.heap_count <= pqp->capacity);
@@ -262,6 +262,10 @@ int64_t cmb_priorityqueue_get(struct cmb_priorityqueue *pqp, void **objectloc)
 
             cmb_logger_info(stdout, "Success, got %p", *objectloc);
             cmb_resourceguard_signal(&(pqp->rear_guard));
+            if (pqp->queue.heap_count > 0u) {
+                /* In case someone else can use what is left */
+                cmb_resourceguard_signal(&(pqp->front_guard));
+            }
             if (caller != NULL) {
                 caller->tiebreaker = CMI_PROCESS_TB_CLEARED;
             }
@@ -312,8 +316,7 @@ int64_t cmb_priorityqueue_put(struct cmb_priorityqueue *pqp,
                     object, priority, ((struct cmi_resourcebase *)pqp)->name, pqp->queue.heap_count);
 
     struct cmb_process *caller = NULL;
-    const struct cmi_hashheap *hp = (struct cmi_hashheap *)&(pqp->rear_guard);
-    bool may_push = cmi_hashheap_is_empty(hp) && (pqp->rear_guard.in_flight == 0u);
+    bool may_push = cmi_resourceguard_may_pass(&(pqp->rear_guard));
 
     while (true) {
         cmb_assert_debug(pqp->queue.heap_count <= pqp->capacity);
@@ -330,6 +333,10 @@ int64_t cmb_priorityqueue_put(struct cmb_priorityqueue *pqp,
             record_sample(pqp);
             cmb_logger_info(stdout, "Success, put %p", object);
             cmb_resourceguard_signal(&(pqp->front_guard));
+            if (pqp->queue.heap_count < pqp->capacity) {
+                /* In case someone else can use the space left */
+                cmb_resourceguard_signal(&(pqp->rear_guard));
+            }
             if (caller != NULL) {
                 caller->tiebreaker = CMI_PROCESS_TB_CLEARED;
             }

@@ -261,6 +261,17 @@ test('stochastic',
      workdir: meson.project_source_root(),
 )
 
+test_handover = executable('test_handover',
+                           files('test_handover.c'),
+                           include_directories : [inc_api, inc_int],
+                           link_with : cimba_lib,
+                           dependencies : [project_deps],
+                           install : false,
+                           native : false
+)
+
+test('handover', test_handover)
+
 embedding_test = executable('test_embedding', 'test_embedding.c',
                             include_directories : [inc_api, inc_int],
                             link_with : cimba_lib,

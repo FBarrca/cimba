@@ -28,6 +28,7 @@
 
 #include "cmi_memutils.h"
 #include "cmi_process.h"
+#include "cmi_resourceguard.h"
 
 /*
  * cmb_buffer_create - Allocate memory for a buffer object.
@@ -234,8 +235,7 @@ int64_t cmb_buffer_get(struct cmb_buffer *bp, uint64_t *amntp)
     *amntp = 0u;
 
     struct cmb_process *caller = NULL;
-    const struct cmi_hashheap *hp = (struct cmi_hashheap *)&(bp->front_guard);
-    bool may_grab = cmi_hashheap_is_empty(hp) && (bp->front_guard.in_flight == 0u);
+    bool may_grab = cmi_resourceguard_may_pass(&(bp->front_guard));
 
     while (true) {
         cmb_assert_debug(bp->level <= bp->capacity);
@@ -332,8 +332,7 @@ int64_t cmb_buffer_put(struct cmb_buffer *bp, uint64_t *amntp)
     uint64_t rem_claim = *amntp;
 
     struct cmb_process *caller = NULL;
-    const struct cmi_hashheap *hp = (struct cmi_hashheap *)&(bp->rear_guard);
-    bool may_push = cmi_hashheap_is_empty(hp) && (bp->rear_guard.in_flight == 0u);
+    bool may_push = cmi_resourceguard_may_pass(&(bp->rear_guard));
 
     while (true) {
         cmb_assert_debug(bp->level <= bp->capacity);

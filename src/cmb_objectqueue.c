@@ -38,6 +38,7 @@
 #include "cmi_mempool.h"
 #include "cmi_memutils.h"
 #include "cmi_process.h"
+#include "cmi_resourceguard.h"
 
 /*
  * struct queue_tag - A tag for the singly linked list that is a queue.
@@ -254,8 +255,7 @@ int64_t cmb_objectqueue_get(struct cmb_objectqueue *oqp, void **objectloc)
                     rbp->name, oqp->length);
 
     struct cmb_process *caller = NULL;
-    const struct cmi_hashheap *hp = (struct cmi_hashheap *)&(oqp->front_guard);
-    bool may_grab = cmi_hashheap_is_empty(hp) && (oqp->front_guard.in_flight == 0u);
+    bool may_grab = cmi_resourceguard_may_pass(&(oqp->front_guard));
 
     while (true) {
         cmb_assert_debug(oqp->length <= oqp->capacity);
@@ -279,6 +279,10 @@ int64_t cmb_objectqueue_get(struct cmb_objectqueue *oqp, void **objectloc)
             cmi_mempool_free(&objectqueue_tags, tag);
 
             cmb_resourceguard_signal(&(oqp->rear_guard));
+            if (oqp->length > 0u) {
+                /* In case someone else can use what is left */
+                cmb_resourceguard_signal(&(oqp->front_guard));
+            }
             if (caller != NULL) {
                 caller->tiebreaker = CMI_PROCESS_TB_CLEARED;
             }
@@ -329,8 +333,7 @@ int64_t cmb_objectqueue_put(struct cmb_objectqueue *oqp, void *object)
                     object, rbp->name, oqp->length);
 
     struct cmb_process *caller = NULL;
-    const struct cmi_hashheap *hp = (struct cmi_hashheap *)&(oqp->rear_guard);
-    bool may_push = cmi_hashheap_is_empty(hp) && (oqp->rear_guard.in_flight == 0u);
+    bool may_push = cmi_resourceguard_may_pass(&(oqp->rear_guard));
 
     while (true) {
         cmb_assert_debug(oqp->length <= oqp->capacity);
@@ -354,6 +357,10 @@ int64_t cmb_objectqueue_put(struct cmb_objectqueue *oqp, void *object)
             record_sample(oqp);
             cmb_logger_info(stdout, "Success, put %p", object);
             cmb_resourceguard_signal(&(oqp->front_guard));
+            if (oqp->length < oqp->capacity) {
+                /* In case someone else can use the space left */
+                cmb_resourceguard_signal(&(oqp->rear_guard));
+            }
 
             if (caller != NULL) {
                 caller->tiebreaker = CMI_PROCESS_TB_CLEARED;
